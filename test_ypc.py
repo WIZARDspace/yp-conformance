@@ -93,6 +93,7 @@ PARAMS = """\
 parameters:
   - name: audit_fee_split_ppm
     value: 10_000
+    unit: ppm
 reference:
   - { name: protocol_upgrade_approval, value: 67 }
 """
@@ -196,8 +197,70 @@ class Checks(unittest.TestCase):
         )
         self.assertEqual(kinds(same, "drift"), [], [f.detail for f in kinds(same, "drift")])
 
+    def test_wrong_value_is_reported_for_both_editions(self):
+        fs = findings(
+            mirror=MIRROR.replace("## Appendix A", "The earmark is `audit_fee_split_ppm` = 2%.\n\n## Appendix A"),
+            hosted=HOSTED.replace(
+                "<h2>Appendix A", "<p>The earmark is <code>audit_fee_split_ppm</code> = 2%.</p><h2>Appendix A"
+            ),
+        )
+        self.assertEqual(sorted(f.summary.split(":")[0] for f in kinds(fs, "value-mismatch")), ["hosted", "mirror"])
+        self.assertEqual(kinds(self.fs, "value-mismatch"), [])
+
     def test_keys_are_stable(self):
         self.assertEqual(sorted(f.key for f in self.fs), sorted(f.key for f in findings()))
+
+
+VALUE_YAML = """\
+meta:
+  block_time_seconds: 1
+parameters:
+  - name: channel_ack_window_blocks
+    value: 600
+    unit: blocks
+  - name: miner_share_ppt
+    value: 750
+    unit: parts-per-thousand
+  - name: validator_attestation_threshold
+    value: 666_666_666
+    unit: perbill-parts
+reference:
+  - { name: protocol_upgrade_enactment_timelock, value: 1_209_600, unit: blocks, note: "14 d" }
+  - { name: fip_decision_deposit, value: "RATIFY", unit: FLOP, note: "TBD" }
+"""
+
+
+class Values(unittest.TestCase):
+    def check(self, line: str) -> list[ypc.Finding]:
+        vals, block_s = ypc.yaml_values(VALUE_YAML)
+        return ypc.values("mirror", ypc.markdown_blocks(line + "\n"), vals, block_s)
+
+    def test_yaml_both_entry_styles(self):
+        vals, block_s = ypc.yaml_values(VALUE_YAML)
+        self.assertEqual(vals["channel_ack_window_blocks"], ("600", "blocks"))
+        self.assertEqual(vals["protocol_upgrade_enactment_timelock"], ("1_209_600", "blocks"))
+        self.assertEqual(block_s, 1)
+
+    def test_restatements_in_other_units_agree(self):
+        for line in [
+            "ack window ([`channel_ack_window_blocks`](#param-channel_ack_window_blocks) = 600)",
+            "split `miner_share_ppt` = 75% miners · rest",
+            "threshold [`validator_attestation_threshold`](#x) = 2/3, root-governable",
+            "timelock `protocol_upgrade_enactment_timelock` = 14 d before enactment",
+            "deposit `fip_decision_deposit` = 5 FLOP placeholder",  # YAML says RATIFY: not comparable
+        ]:
+            self.assertEqual(self.check(line), [], line)
+
+    def test_wrong_restatements_are_flagged(self):
+        for line, shown in [
+            ("ack window (`channel_ack_window_blocks` = 900)", "= 900"),
+            ("split `miner_share_ppt` = 85% miners", "= 85%"),
+            ("timelock `protocol_upgrade_enactment_timelock` = 7 d", "= 7d"),
+            ("threshold `validator_attestation_threshold` = 1/2", "= 1/2"),
+        ]:
+            found = self.check(line)
+            self.assertEqual(len(found), 1, line)
+            self.assertIn(shown, found[0].summary)
 
 
 class Main(unittest.TestCase):

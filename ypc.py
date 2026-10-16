@@ -15,6 +15,8 @@ Checks (each finding carries a stable key, so a finding is alerted once):
   rule-undef       an R-id referenced in an edition but never defined there ("Rn.m — ")
   symbol-undef     a symbol in a rule's formula (mirror) glossed neither in that rule, its section,
                    nor §1.1/§1.2; where else it is glossed is listed, since that may be another meaning
+  value-mismatch   a restated parameter value ("`name` = 600", "= 7 d", "= 75%") that disagrees with
+                   the params YAML, the document's machine-checkable numeric contract
 
 Output: reports/latest.md + reports/latest.json every run; NEW findings are appended to
 ~/YELLOWPAPER-ALERT.txt. Nothing is posted anywhere: findings are leads to verify by hand.
@@ -38,6 +40,7 @@ import subprocess
 import sys
 import urllib.request
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -471,10 +474,81 @@ def symbols(blocks: list[Block]) -> list[Finding]:
     return out
 
 
+def yaml_values(text: str) -> tuple[dict[str, tuple[str, str]], int]:
+    """name -> (value, unit) from both YAML entry styles, plus meta.block_time_seconds."""
+    vals: dict[str, tuple[str, str]] = {}
+    for m in re.finditer(r"(?ms)^  - name: ([a-z0-9_]+)\n(.*?)(?=^  - |^[a-z])", text):
+        v = re.search(r"(?m)^    value: *([^\n#]+)", m.group(2))
+        u = re.search(r"(?m)^    unit: *([^\n#]+)", m.group(2))
+        if v:
+            vals[m.group(1)] = (v.group(1).strip(), u.group(1).strip() if u else "")
+    for m in re.finditer(r"\{\s*name:\s*([a-z0-9_]+),\s*value:\s*([^,]+),\s*unit:\s*([^,}]+)", text):
+        vals[m.group(1)] = (m.group(2).strip(), m.group(3).strip())
+    bt = re.search(r"(?m)^\s*block_time_seconds:\s*([0-9]+)", text)
+    return vals, int(bt.group(1)) if bt else 1
+
+
+VALUE = re.compile(
+    r"`?([a-z][a-z0-9_]+)`?\]?(?:\(#[^)]*\))?\s*(?:=|≔)\s*\*{0,2}~?"
+    r"(-?[0-9][0-9,_]*(?:\.[0-9]+)?(?:/[0-9]+)?)\s*(%|×|(?:ppm|ppt|FLOP|blocks?|min|s|d|days|h)\b)?"
+)
+TIME_S = {"s": 1, "min": 60, "h": 3600, "d": 86400, "days": 86400}
+SCALE = {"ppt": 1000, "parts-per-thousand": 1000, "ppm": 10**6, "perbill": 10**9, "percent": 100}
+
+
+def _number(s: str) -> Fraction:
+    s = s.replace(",", "").replace("_", "")
+    if "/" in s:
+        a, b = s.split("/")
+        return Fraction(a) / Fraction(b)
+    return Fraction(s)
+
+
+def to_yaml_units(text_num: str, text_unit: str, yaml_unit: str, block_s: int) -> Fraction:
+    """Convert a restated value into the YAML's unit: 75% -> 750 ppt, 2/3 -> perbill, 7 d -> blocks."""
+    v, u, yu = _number(text_num), text_unit or "", yaml_unit.lower()
+    for key, full in SCALE.items():
+        if key in yu:
+            if u == "%":
+                return v * full / 100
+            if u in ("", "×") and v <= 10 and full != 100:  # a ratio: 2/3, 1.1×
+                return v * full
+            return v
+    if "block" in yu and u in TIME_S:
+        return v * TIME_S[u] / block_s
+    return v
+
+
+def values(edition: str, blocks: list[Block], vals: dict[str, tuple[str, str]], block_s: int) -> list[Finding]:
+    out: list[Finding] = []
+    for b in blocks:
+        for m in VALUE.finditer(b.raw or b.text):
+            name, num, unit = m.group(1), m.group(2), m.group(3) or ""
+            if name not in vals:
+                continue
+            yv, yu = vals[name]
+            try:
+                stated, canon = to_yaml_units(num, unit, yu, block_s), _number(yv.strip("\"'"))
+            except (ValueError, ZeroDivisionError):
+                continue  # a YAML value such as "RATIFY" has nothing to compare against
+            if abs(stated - canon) > max(1, abs(canon) / 10**6):
+                summary = f"{edition}: {_label(b)} states `{name}` = {num}{unit}; params YAML has {yv} {yu}"
+                out.append(Finding("value-mismatch", _label(b), summary.rstrip(), b.text[:300]))
+    return out
+
+
 def run_checks(src: Sources) -> list[Finding]:
     mb, hb = markdown_blocks(src.mirror_md), html_blocks(src.hosted_html)
     decisions, params = defined_decisions(src.decisions), yaml_params(src.params_yaml)
-    return drift(mb, hb) + xref("mirror", mb, decisions, params) + xref("hosted", hb, decisions, params) + symbols(mb)
+    vals, block_s = yaml_values(src.params_yaml)
+    return (
+        drift(mb, hb)
+        + xref("mirror", mb, decisions, params)
+        + xref("hosted", hb, decisions, params)
+        + symbols(mb)
+        + values("mirror", mb, vals, block_s)
+        + values("hosted", hb, vals, block_s)
+    )
 
 
 # --- state, report, alert -----------------------------------------------------------------

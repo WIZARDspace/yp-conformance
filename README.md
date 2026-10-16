@@ -15,6 +15,7 @@ It compares the hosted edition (https://flop.finance/intro/yellowpaper/) with th
 | `decision-undef` | a `D-xxxx` cited by an edition with no `## D-xxxx` heading in `decisions/` |
 | `param-undef` | an Appendix A parameter row whose name is not in the params YAML |
 | `rule-undef` | an `Rn.m` referenced in an edition but never defined there |
+| `value-mismatch` | a restated parameter value (`` `name` = 600 ``, `= 7 d`, `= 75%`, `= 2/3`) that disagrees with the params YAML once units are converted (1 block = `block_time_seconds`) |
 | `symbol-undef` | a symbol in a rule's formula (mirror) glossed neither in that rule, its section, nor §1.1/§1.2; other glosses are listed, since they may carry another meaning (R1.2a's `R` vs §1.3's shard count) |
 
 Comparison ignores case, whitespace and punctuation. It skips mermaid diagrams, the site's
@@ -25,7 +26,7 @@ navigation and banners (the `IGNORE` list in `ypc.py`, one reason per entry), an
 
 ```sh
 python3 -I ypc.py           # live: fetch, check, report, alert on NEW findings
-python3 -I test_ypc.py      # 15 tests, stdlib only, no network
+python3 -I test_ypc.py      # 19 tests, stdlib only, no network
 ```
 
 - Each run writes `reports/latest.md` and `reports/latest.json`.
@@ -48,5 +49,7 @@ the outputs.
 ## Not covered yet
 
 - Symbols glossed only in prose without backticks ("the foreign duration") still flag: a lead, not a verdict.
-- Contradictions between a normative section and an informative appendix.
+- Contradictions in meaning between a normative section and an informative appendix (#161's class)
+  need a reader. Only the measurable slice (restated values) is automated.
+- Values restated without `=` ("**7 days** ([`channel_dispute_window_blocks`])") are not checked.
 - Golden-vector generation for money rules (`~/flop-money-path-corpus` covers this by hand).
