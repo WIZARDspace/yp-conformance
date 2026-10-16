@@ -1,0 +1,50 @@
+# yp-conformance
+
+Checks the FLOP Yellow Paper against itself and alerts when something new turns up. It is
+read-only: it never posts anything. A finding is a lead to verify by hand before citing it.
+
+It compares the hosted edition (https://flop.finance/intro/yellowpaper/) with the mirror
+`flop-labs/yellowpaper@main` (`yellowpaper.md`, `params/flop-protocol-params.yaml`,
+`decisions/*.md`).
+
+| kind | finds |
+|---|---|
+| `drift` | a paragraph, list item or table row whose text differs between the editions (word diff) |
+| `drift-only` | a block present in one edition with no counterpart in the other |
+| `drift-columns` | per section, table rows the hosted edition only extends (extra columns) |
+| `decision-undef` | a `D-xxxx` cited by an edition with no `## D-xxxx` heading in `decisions/` |
+| `param-undef` | an Appendix A parameter row whose name is not in the params YAML |
+| `rule-undef` | an `Rn.m` referenced in an edition but never defined there |
+
+Comparison ignores case, whitespace and punctuation. It skips mermaid diagrams, and the
+site's navigation and banners (the `IGNORE` list in `ypc.py`, one reason per entry).
+
+## Running
+
+```sh
+python3 -I ypc.py           # live: fetch, check, report, alert on NEW findings
+python3 -I test_ypc.py      # 13 tests, stdlib only, no network
+```
+
+- Each run writes `reports/latest.md` and `reports/latest.json`.
+- Findings not seen in an earlier run (`~/.yp-conformance.state`) are appended to
+  `~/YELLOWPAPER-ALERT.txt`.
+- The first run records a baseline and does not itemise it.
+- Exit codes: 0 = nothing new, 1 = new findings, 2 = the check broke. A broken check also
+  writes `CHECK BROKE` to the alert file.
+
+`YPC_FIXTURE=<dir>` reads `yellowpaper.md`, `hosted.html`, `params.yaml` and `decisions/*.md`
+from a directory instead of the network. `YPC_STATE`, `YPC_ALERT` and `YPC_REPORTS` redirect
+the outputs.
+
+## Schedule
+
+- cron: `37 * * * *` (hourly), log in `cron.log`.
+- `~/boot-catchup.sh` lane `yp-conformance` (70 min) reruns it after a sleep or a power-off.
+- To stop it, remove both entries.
+
+## Not covered yet
+
+- Undefined symbols inside formulas (e.g. R1.2a's `R`).
+- Contradictions between a normative section and an informative appendix.
+- Golden-vector generation for money rules (`~/flop-money-path-corpus` covers this by hand).

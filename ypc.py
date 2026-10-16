@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+"""Yellow Paper conformance agent: edition drift + cross-reference checks.
+
+Reads, never writes, anything upstream:
+  - mirror:   flop-labs/yellowpaper@main  (yellowpaper.md, params YAML, decisions/*.md)
+  - hosted:   https://flop.finance/intro/yellowpaper/
+
+Checks (each finding carries a stable key, so a finding is alerted once):
+  drift            a block (paragraph, list item, table row) whose text differs between the
+                   hosted edition and the mirror, paired with its nearest counterpart
+  drift-only       a block present in one edition with no counterpart in the other
+  drift-columns    per section: table rows the hosted edition only extends (extra columns)
+  decision-undef   a D-id cited by an edition but defined by no `## D-xxxx` heading in decisions/
+  param-undef      a parameter-table row in an edition whose name is not in the params YAML
+  rule-undef       an R-id referenced in an edition but never defined there ("Rn.m — ")
+
+Output: reports/latest.md + reports/latest.json every run; NEW findings are appended to
+~/YELLOWPAPER-ALERT.txt. Nothing is posted anywhere: findings are leads to verify by hand.
+
+Testing: YPC_FIXTURE=<dir> reads yellowpaper.md, hosted.html, params.yaml and decisions/*.md
+from <dir> instead of the network; YPC_STATE / YPC_ALERT / YPC_REPORTS redirect the outputs.
+
+Exit: 0 = nothing new, 1 = new findings, 2 = the check itself broke.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import difflib
+import hashlib
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+from dataclasses import asdict, dataclass
+from html.parser import HTMLParser
+from pathlib import Path
+
+REPO = "flop-labs/yellowpaper"
+HOSTED_URL = "https://flop.finance/intro/yellowpaper/"
+HERE = Path(__file__).resolve().parent
+
+STATE = Path(os.environ.get("YPC_STATE", Path.home() / ".yp-conformance.state"))
+ALERT = Path(os.environ.get("YPC_ALERT", Path.home() / "YELLOWPAPER-ALERT.txt"))
+REPORTS = Path(os.environ.get("YPC_REPORTS", HERE / "reports"))
+FIXTURE = os.environ.get("YPC_FIXTURE")
+
+RULE_DEF = re.compile(r"\b(R\d+\.\d+[a-z]?) — ")
+RULE_DEF_START = re.compile(r"^(R\d+\.\d+[a-z]?)(?: —|\.? )")  # "R3.4a. …", "R1.2a — …", table cell
+RULE_DEF_INLINE = re.compile(r"(?:[.:;]\s)(R\d+\.\d+[a-z]?)\. (?=[A-Z])")  # "… prose. R7.1b. An …"
+RULE_REF = re.compile(r"\bR\d+\.\d+[a-z]?\b")
+DECISION = re.compile(r"\bD-0\d{3}\b")
+IDENT = re.compile(r"^[a-z][a-z0-9_]*_[a-z0-9_]+$")
+PAIR_MIN = 0.6  # below this similarity two blocks are reported as unrelated, not as an edit
+
+
+# --- sources ------------------------------------------------------------------------------
+
+
+@dataclass
+class Sources:
+    mirror_md: str
+    hosted_html: str
+    params_yaml: str
+    decisions: dict[str, str]
+    mirror_sha: str
+
+
+def gh_raw(path: str, ref: str) -> str:
+    out = subprocess.run(
+        ["gh", "api", "-H", "Accept: application/vnd.github.raw", f"repos/{REPO}/contents/{path}?ref={ref}"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(f"gh api {path}: {out.stderr.strip()[:200]}")
+    return out.stdout
+
+
+def gh_json(path: str):
+    out = subprocess.run(["gh", "api", path], check=False, capture_output=True, text=True, timeout=120)
+    if out.returncode != 0:
+        raise RuntimeError(f"gh api {path}: {out.stderr.strip()[:200]}")
+    return json.loads(out.stdout)
+
+
+def fetch() -> Sources:
+    if FIXTURE:
+        d = Path(FIXTURE)
+        return Sources(
+            (d / "yellowpaper.md").read_text(),
+            (d / "hosted.html").read_text(),
+            (d / "params.yaml").read_text(),
+            {p.name: p.read_text() for p in sorted((d / "decisions").glob("*.md"))},
+            "fixture",
+        )
+    sha = gh_json(f"repos/{REPO}/commits/main")["sha"]
+    names = [e["name"] for e in gh_json(f"repos/{REPO}/contents/decisions?ref={sha}") if e["name"].endswith(".md")]
+    req = urllib.request.Request(HOSTED_URL, headers={"User-Agent": "Mozilla/5.0 (yp-conformance)"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        hosted = r.read().decode("utf-8")
+    return Sources(
+        gh_raw("yellowpaper.md", sha),
+        hosted,
+        gh_raw("params/flop-protocol-params.yaml", sha),
+        {n: gh_raw(f"decisions/{n}", sha) for n in names},
+        sha,
+    )
+
+
+# --- blocks -------------------------------------------------------------------------------
+
+
+@dataclass
+class Block:
+    text: str  # normalized, comparable across editions
+    where: str  # nearest heading, for the reader
+    kind: str  # "p", "li", "tr", "h"
+    line: int = 0  # mirror line number (0 for hosted)
+
+
+def norm(t: str) -> str:
+    t = re.sub(r"<[^>]+>", " ", t)  # inline HTML in the markdown (anchors in generated tables)
+    t = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", t)  # markdown links -> text
+    t = html.unescape(t)
+    t = re.sub(r"[`*\\]", "", t)  # underscores stay: they are identifiers here, never emphasis
+    t = t.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
+    t = re.sub(r"\s+", " ", t).strip()
+    return t.strip("|").strip()
+
+
+def markdown_blocks(md: str) -> list[Block]:
+    blocks: list[Block] = []
+    where, buf, kind, start, fence = "", [], "p", 0, False
+
+    def flush():
+        nonlocal buf
+        text = norm(" ".join(buf))
+        if text and not re.fullmatch(r"[-:| ]+", text):
+            blocks.append(Block(text, where, kind, start))
+        buf = []
+
+    mermaid = False
+    for n, raw in enumerate(md.split("\n"), 1):
+        line = raw.rstrip()
+        if line.lstrip().startswith("```"):
+            flush()
+            if not fence:
+                mermaid = "mermaid" in line
+                kind, start = "p", n + 1
+            fence = not fence
+            continue
+        if fence:  # a code block is one block; mermaid is skipped (hosted renders it as SVG)
+            if not mermaid:
+                buf.append(line)
+            continue
+        line = re.sub(r"^\s*>\s?", "", line)  # blockquote marker
+        if not line.strip():
+            flush()
+            continue
+        if re.match(r"^#{1,6} ", line):
+            flush()
+            where = norm(line.lstrip("#"))
+            blocks.append(Block(where, where, "h", n))
+            continue
+        if line.lstrip().startswith("|"):
+            flush()
+            cells = [norm(c) for c in line.strip().strip("|").split("|")]
+            text = " ".join(c for c in cells if c)
+            if text and not re.fullmatch(r"[-: ]+", text):
+                blocks.append(Block(text, where, "tr", n))
+            continue
+        if re.match(r"^\s*(?:[-*+]|\d+\.) ", line) and not line.startswith("    "):
+            flush()
+            kind, start = "li", n
+            buf.append(re.sub(r"^\s*(?:[-*+]|\d+\.) ", "", line))
+            continue
+        if not buf:
+            kind, start = "p", n
+        buf.append(line)
+    flush()
+    return blocks
+
+
+class _HTMLBlocks(HTMLParser):
+    BLOCK = frozenset({"p", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "dt", "dd", "blockquote", "pre"})
+    SKIP = frozenset({"script", "style", "svg", "nav", "head"})
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.blocks: list[Block] = []
+        self.buf: list[str] = []
+        self.stack: list[str] = []
+        self.skip = 0
+        self.where = ""
+        self.cells: list[str] | None = None
+
+    def _flush(self, tag: str | None):
+        text = norm("".join(self.buf))
+        self.buf = []
+        if not text:
+            return
+        if tag and tag[0] == "h" and tag[1:].isdigit():
+            self.where = text
+            self.blocks.append(Block(text, text, "h"))
+        else:
+            self.blocks.append(Block(text, self.where, "li" if tag == "li" else "p"))
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self.skip += 1
+            return
+        if self.skip:
+            return
+        if tag == "tr":
+            self._flush(self.stack[-1] if self.stack else None)
+            self.cells = []
+        elif tag in ("td", "th") and self.cells is not None:
+            self.buf = []
+        elif tag in self.BLOCK:
+            self._flush(self.stack[-1] if self.stack else None)
+            self.stack.append(tag)
+        elif tag == "br":
+            self.buf.append(" ")
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP:
+            self.skip = max(0, self.skip - 1)
+            return
+        if self.skip:
+            return
+        if tag in ("td", "th") and self.cells is not None:
+            self.cells.append(norm("".join(self.buf)))
+            self.buf = []
+        elif tag == "tr" and self.cells is not None:
+            text = " ".join(c for c in self.cells if c)
+            if text:
+                self.blocks.append(Block(text, self.where, "tr"))
+            self.cells = None
+        elif tag in self.BLOCK and self.stack and self.stack[-1] == tag:
+            self._flush(tag)
+            self.stack.pop()
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.buf.append(data)
+
+
+def html_blocks(page: str) -> list[Block]:
+    main = re.search(r"(?is)<main[^>]*>(.*)</main>", page)
+    p = _HTMLBlocks()
+    p.feed(main.group(1) if main else page)
+    p._flush(None)
+    return p.blocks
+
+
+# --- checks -------------------------------------------------------------------------------
+
+
+@dataclass
+class Finding:
+    kind: str
+    where: str
+    summary: str
+    detail: str
+    key: str = ""
+
+    def __post_init__(self):
+        if not self.key:
+            basis = f"{self.kind}|{self.summary}|{self.detail}"
+            self.key = hashlib.sha256(basis.encode()).hexdigest()[:16]
+
+
+def word_diff(a: str, b: str) -> str:
+    aw, bw = a.split(), b.split()
+    parts = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, aw, bw, autojunk=False).get_opcodes():
+        if op == "equal":
+            continue
+        old, new = " ".join(aw[i1:i2]), " ".join(bw[j1:j2])
+        parts.append(f"[-{old}-]{{+{new}+}}" if old and new else (f"[-{old}-]" if old else f"{{+{new}+}}"))
+    return " ".join(parts)
+
+
+def _label(b: Block) -> str:
+    rid = RULE_DEF_START.match(b.text) or RULE_DEF.search(b.text)
+    base = rid.group(1) if rid else (b.where[:60] or "(top)")
+    return f"{base} (mirror L{b.line})" if b.line else base
+
+
+# Blocks that differ between editions by construction, not by content. Each entry says why.
+IGNORE = [
+    re.compile(r"^Published mirror — "),  # the mirror's own generated-file banner
+    re.compile(r"▾"),  # the site's navigation menu
+    re.compile(r"^FLOP Network · (Yellow Paper|Project intro)"),  # site header and footer
+    re.compile(r"^Contents$"),  # the site's table-of-contents label
+]
+
+
+def ckey(text: str) -> str:
+    """Comparison key: case, whitespace and punctuation are rendering, not content."""
+    return re.sub(r"[\W_]+", "", text.lower())
+
+
+def drift(mirror: list[Block], hosted: list[Block]) -> list[Finding]:
+    keep = lambda b: b.kind != "h" and not any(p.search(b.text) for p in IGNORE)
+    m_keys = {ckey(b.text) for b in mirror}
+    h_keys = {ckey(b.text) for b in hosted}
+    m_only = [b for b in mirror if ckey(b.text) not in h_keys and keep(b)]
+    h_only = [b for b in hosted if ckey(b.text) not in m_keys and keep(b)]
+    findings: list[Finding] = []
+    extended: dict[str, list[str]] = {}  # section -> rows whose hosted text only appends
+    used: set[int] = set()
+    for m in m_only:
+        mk = ckey(m.text)
+        best, score = None, 0.0
+        for i, h in enumerate(h_only):
+            if i in used or h.kind != m.kind:
+                continue
+            if h.kind == "tr" and ckey(h.text).startswith(mk):  # same row plus extra columns
+                best, score = i, 1.0
+                break
+            mr, hr = RULE_DEF_START.match(m.text), RULE_DEF_START.match(h.text)
+            if mr and hr and mr.group(1) == hr.group(1):  # the same rule, however much it changed
+                best, score = i, 1.0
+                break
+            sm = difflib.SequenceMatcher(None, m.text, h.text, autojunk=False)
+            if sm.real_quick_ratio() < PAIR_MIN or sm.quick_ratio() < PAIR_MIN:
+                continue
+            r = sm.ratio()
+            if r > score:
+                best, score = i, r
+        if best is None or score < PAIR_MIN:
+            findings.append(Finding("drift-only", _label(m), f"{_label(m)}: in mirror only", m.text[:600]))
+            continue
+        used.add(best)
+        h = h_only[best]
+        if m.kind == "tr" and ckey(h.text).startswith(mk):
+            extended.setdefault(m.where, []).append(" ".join(m.text.split()[:6]))
+            continue
+        findings.append(
+            Finding("drift", _label(m), f"{_label(m)}: hosted text differs from mirror", word_diff(m.text, h.text))
+        )
+    for i, h in enumerate(h_only):
+        if i not in used:
+            findings.append(Finding("drift-only", _label(h), f"{_label(h)}: in hosted only", h.text[:600]))
+    for where, rows in extended.items():
+        findings.append(
+            Finding(
+                "drift-columns",
+                where,
+                f"{where[:60]}: {len(rows)} table rows carry extra trailing text (columns) in hosted only",
+                "; ".join(rows)[:600],
+            )
+        )
+    return findings
+
+
+def defined_decisions(decisions: dict[str, str]) -> set[str]:
+    return {m.group(1) for t in decisions.values() for m in re.finditer(r"(?m)^#{2,4} (D-0\d{3})\b", t)}
+
+
+def yaml_params(text: str) -> set[str]:
+    return set(re.findall(r"(?m)^\s*-\s*(?:\{\s*)?name:\s*([a-z][a-z0-9_]*)", text))
+
+
+def xref(edition: str, blocks: list[Block], decisions: set[str], params: set[str]) -> list[Finding]:
+    out: list[Finding] = []
+    text = "\n".join(b.text for b in blocks)
+    for d in sorted(set(DECISION.findall(text)) - decisions):
+        where = next(_label(b) for b in blocks if d in b.text)
+        n = sum(b.text.count(d) for b in blocks)
+        out.append(Finding("decision-undef", where, f"{edition}: {d} cited {n}x, no `## {d}` in decisions/", where))
+    defined = set(RULE_DEF.findall(text)) | set(RULE_DEF_INLINE.findall(text))
+    defined |= {m.group(1) for b in blocks if (m := RULE_DEF_START.match(b.text))}
+    for r in sorted(set(RULE_REF.findall(text)) - defined):
+        where = next(_label(b) for b in blocks if re.search(rf"\b{re.escape(r)}\b", b.text))
+        out.append(Finding("rule-undef", where, f"{edition}: {r} referenced, never defined", where))
+    flagged: set[str] = set()
+    for b in blocks:  # Appendix A is the parameter reference; other tables are wire formats
+        if b.kind != "tr" or not b.where.startswith("Appendix A"):
+            continue
+        cells = b.text.split(" ")
+        first, value = cells[0], (cells[1] if len(cells) > 1 else "")
+        # A parameter row's second cell is a value or an on-chain name, never a prose word
+        # (summary tables in Appendix A start "`model_hash` measured …").
+        if re.fullmatch(r"[a-z-]+|Value|/|\(.*", value):
+            continue
+        if IDENT.match(first) and first not in params and first not in flagged:
+            flagged.add(first)
+            out.append(
+                Finding(
+                    "param-undef",
+                    _label(b),
+                    f"{edition}: Appendix A row `{first}` is not a params YAML name",
+                    b.text[:300],
+                )
+            )
+    return out
+
+
+def run_checks(src: Sources) -> list[Finding]:
+    mb, hb = markdown_blocks(src.mirror_md), html_blocks(src.hosted_html)
+    decisions, params = defined_decisions(src.decisions), yaml_params(src.params_yaml)
+    return drift(mb, hb) + xref("mirror", mb, decisions, params) + xref("hosted", hb, decisions, params)
+
+
+# --- state, report, alert -----------------------------------------------------------------
+
+
+def now() -> str:
+    return dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def report(findings: list[Finding], new: set[str], src: Sources, stamp: str) -> None:
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    data = {
+        "at": stamp,
+        "mirror": src.mirror_sha,
+        "hosted": HOSTED_URL,
+        "findings": [asdict(f) | {"new": f.key in new} for f in findings],
+    }
+    (REPORTS / "latest.json").write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n")
+    lines = [f"# Yellow Paper conformance — {stamp}", "", f"mirror `{src.mirror_sha[:12]}` vs hosted {HOSTED_URL}", ""]
+    by: dict[str, list[Finding]] = {}
+    for f in findings:
+        by.setdefault(f.kind, []).append(f)
+    for kind, fs in by.items():
+        lines += [f"## {kind} ({len(fs)})", ""]
+        for f in fs:
+            lines.append(f"- {'**NEW** ' if f.key in new else ''}{f.summary}  `{f.key}`")
+            if f.detail and f.detail != f.where:
+                lines.append(f"  - {f.detail[:700]}")
+        lines.append("")
+    lines.append("Leads only: verify each against both editions before citing it anywhere.")
+    (REPORTS / "latest.md").write_text("\n".join(lines) + "\n")
+
+
+def main() -> int:
+    stamp = now()
+    try:
+        src = fetch()
+        findings = run_checks(src)
+    except Exception as e:  # noqa: BLE001 -- a broken check must be loud, not silent
+        with ALERT.open("a") as fh:
+            fh.write(f"\n== {stamp} yp-conformance\nCHECK BROKE: {type(e).__name__}: {e}\n")
+        print(f"{stamp} broke: {e}", file=sys.stderr)
+        return 2
+    first_run = not STATE.exists()
+    seen = set(json.loads(STATE.read_text())["seen"]) if not first_run else set()
+    new = {f.key for f in findings} - seen
+    report(findings, new, src, stamp)
+    STATE.write_text(json.dumps({"seen": sorted(seen | new), "at": stamp, "mirror": src.mirror_sha}) + "\n")
+    print(f"{stamp} mirror={src.mirror_sha[:7]} findings={len(findings)} new={len(new)} first_run={first_run}")
+    if not new:
+        return 0
+    with ALERT.open("a") as fh:
+        if first_run:
+            fh.write(
+                f"\n== {stamp} yp-conformance baseline\n{len(findings)} findings recorded as the baseline; "
+                f"see {REPORTS / 'latest.md'}. Only NEW findings alert from here on.\n"
+            )
+        else:
+            fh.write(f"\n== {stamp} yp-conformance (mirror {src.mirror_sha[:7]})\n")
+            for f in findings:
+                if f.key in new:
+                    fh.write(f"NEW {f.kind}: {f.summary}\n")
+            fh.write(f"  report: {REPORTS / 'latest.md'}\n")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,210 @@
+"""Tests for ypc.py. Run: python3 -m unittest -v test_ypc (stdlib only, no network)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import ypc
+
+MIRROR = """\
+> Published mirror — 0.5.0 (draft). This file is generated.
+
+# FLOP Yellow Paper
+
+## 8. Vesting
+
+- **R8.7 — Unlock credit.** Credit **MUST** accrue only from settled payouts (D-0517).
+
+- **R8.8.** Credit stays per account; see R8.7 and R8.9.
+
+```text
+F_eff ≈ 2 · P_active · N
+```
+
+## Appendix A — Parameter Reference
+
+| Name | Value | Unit |
+|---|---|---|
+| <a id="param-audit_fee_split_ppm"></a>`audit_fee_split_ppm` | 10_000 | ppm |
+| `model_hash` | measured dm-verity root | §3.3 |
+
+## Appendix H — Status
+
+| Requirement | Status |
+|---|---|
+| Payout atomicity | PARTIAL |
+"""
+
+HOSTED = """\
+<html><body><nav>Overview Roles ▾ Miner</nav><main>
+<h1>FLOP Yellow Paper</h1>
+<h2>8. Vesting</h2>
+<ul>
+<li><strong>R8.7 — Unlock credit.</strong> Credit <strong>MUST</strong> accrue from settled payouts and block rewards (D-0517, D-0599).</li>
+<li><strong>R8.8.</strong> Credit stays per account; see R8.7 and R8.9.</li>
+</ul>
+<pre>F_eff ≈ 2 · P_active · N</pre>
+<h2>Appendix A — Parameter Reference</h2>
+<table><tr><th>Name</th><th>Value</th><th>Unit</th></tr>
+<tr><td><code>audit_fee_split_ppm</code></td><td>10_000</td><td>ppm</td></tr>
+<tr><td><code>inference_fee_miner_share_ppt</code></td><td>850</td><td>ppt</td></tr>
+<tr><td><code>model_hash</code></td><td>measured dm-verity root</td><td>§3.3</td></tr>
+</table>
+<h2>Appendix H — Status</h2>
+<table><tr><th>Requirement</th><th>Status</th><th>Code path</th></tr>
+<tr><td>Payout atomicity</td><td>PARTIAL</td><td>compute-channel payout_settlement; resolve_unrecoverable_transcript_inner; runtime cooperative_work_credit tests · #2375</td></tr>
+</table>
+<p>A paragraph that exists only on the site.</p>
+</main></body></html>
+"""
+
+PARAMS = """\
+parameters:
+  - name: audit_fee_split_ppm
+    value: 10_000
+reference:
+  - { name: protocol_upgrade_approval, value: 67 }
+"""
+
+DECISIONS = "## D-0517 — Unlock credit\n\ntext\n"
+
+
+def fixture(root: Path, mirror=MIRROR, hosted=HOSTED) -> Path:
+    (root / "decisions").mkdir(parents=True, exist_ok=True)
+    (root / "yellowpaper.md").write_text(mirror)
+    (root / "hosted.html").write_text(hosted)
+    (root / "params.yaml").write_text(PARAMS)
+    (root / "decisions" / "v0.5.md").write_text(DECISIONS)
+    return root
+
+
+def findings(mirror=MIRROR, hosted=HOSTED) -> list[ypc.Finding]:
+    with tempfile.TemporaryDirectory() as d:
+        os.environ["YPC_FIXTURE"] = str(fixture(Path(d), mirror, hosted))
+        try:
+            ypc.FIXTURE = os.environ["YPC_FIXTURE"]
+            return ypc.run_checks(ypc.fetch())
+        finally:
+            ypc.FIXTURE = None
+            del os.environ["YPC_FIXTURE"]
+
+
+def kinds(fs, kind):
+    return [f for f in fs if f.kind == kind]
+
+
+class Checks(unittest.TestCase):
+    def setUp(self):
+        self.fs = findings()
+
+    def test_changed_rule_is_paired_and_diffed(self):
+        drift = kinds(self.fs, "drift")
+        self.assertEqual(len(drift), 1, [f.summary for f in drift])
+        self.assertTrue(drift[0].summary.startswith("R8.7 "))
+        self.assertIn("block rewards", drift[0].detail)
+
+    def test_unchanged_rule_and_code_block_are_not_reported(self):
+        text = " ".join(f.summary + f.detail for f in self.fs)
+        self.assertNotIn("R8.8 ", " ".join(f.summary for f in kinds(self.fs, "drift")))
+        self.assertNotIn("P_active", text)
+
+    def test_banner_and_navigation_are_ignored(self):
+        text = " ".join(f.detail for f in self.fs)
+        self.assertNotIn("Published mirror", text)
+        self.assertNotIn("▾", text)
+
+    def test_hosted_only_paragraph_and_row(self):
+        only = [f.detail for f in kinds(self.fs, "drift-only")]
+        self.assertIn("A paragraph that exists only on the site.", only)
+        self.assertTrue(any(d.startswith("inference_fee_miner_share_ppt 850") for d in only), only)
+
+    def test_extra_column_is_grouped_not_itemized(self):
+        cols = kinds(self.fs, "drift-columns")
+        self.assertEqual(len(cols), 1)
+        self.assertIn("Appendix H", cols[0].summary)
+        self.assertNotIn("Payout atomicity", " ".join(f.detail for f in kinds(self.fs, "drift-only")))
+
+    def test_undefined_decision_only_in_hosted(self):
+        und = kinds(self.fs, "decision-undef")
+        self.assertEqual([f.summary.split(":")[0] for f in und], ["hosted"])
+        self.assertIn("D-0599", und[0].summary)
+
+    def test_undefined_rule_reference(self):
+        und = sorted(f.summary for f in kinds(self.fs, "rule-undef"))
+        self.assertEqual(und, ["hosted: R8.9 referenced, never defined", "mirror: R8.9 referenced, never defined"])
+
+    def test_rule_defined_mid_paragraph_is_defined(self):
+        mirror = MIRROR.replace("see R8.7 and R8.9.", "see R8.7 and R8.9. R8.9. Defined inline here.")
+        self.assertEqual(
+            [f.summary for f in kinds(findings(mirror=mirror), "rule-undef")],
+            ["hosted: R8.9 referenced, never defined"],
+        )
+
+    def test_parameter_row_missing_from_yaml_but_not_summary_rows(self):
+        und = [f.summary for f in kinds(self.fs, "param-undef")]
+        self.assertEqual(und, ["hosted: Appendix A row `inference_fee_miner_share_ppt` is not a params YAML name"])
+
+    def test_identical_editions_give_no_drift(self):
+        same = findings(
+            hosted=HOSTED.replace(
+                "accrue from settled payouts and block rewards (D-0517, D-0599)",
+                "accrue only from settled payouts (D-0517)",
+            )
+        )
+        self.assertEqual(kinds(same, "drift"), [], [f.detail for f in kinds(same, "drift")])
+
+    def test_keys_are_stable(self):
+        self.assertEqual(sorted(f.key for f in self.fs), sorted(f.key for f in findings()))
+
+
+class Main(unittest.TestCase):
+    def run_main(self, root: Path, fixture_dir: Path) -> subprocess.CompletedProcess:
+        env = dict(
+            os.environ,
+            YPC_FIXTURE=str(fixture_dir),
+            YPC_STATE=str(root / "state"),
+            YPC_ALERT=str(root / "alert"),
+            YPC_REPORTS=str(root / "reports"),
+        )
+        return subprocess.run(
+            [sys.executable, "-I", str(HERE / "ypc.py")], env=env, capture_output=True, text=True, check=False
+        )
+
+    def test_baseline_then_quiet_then_new_finding(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fx = fixture(root / "fx")
+            first = self.run_main(root, fx)
+            self.assertEqual(first.returncode, 1, first.stderr)
+            self.assertIn("baseline", (root / "alert").read_text())
+            self.assertTrue((root / "reports" / "latest.md").exists())
+            self.assertEqual(self.run_main(root, fx).returncode, 0)  # nothing new: silent
+            before = (root / "alert").read_text()
+            fixture(fx, hosted=HOSTED.replace("</main>", "<p>R12.1a — A new fee split (D-0525).</p></main>"))
+            third = self.run_main(root, fx)
+            self.assertEqual(third.returncode, 1)
+            added = (root / "alert").read_text()[len(before) :]
+            self.assertIn("NEW drift-only", added)
+            self.assertIn("NEW decision-undef: hosted: D-0525", added)
+            data = json.loads((root / "reports" / "latest.json").read_text())
+            self.assertTrue(any(f["new"] for f in data["findings"]))
+
+    def test_broken_source_exits_2_and_alerts(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            r = self.run_main(root, root / "missing")
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("CHECK BROKE", (root / "alert").read_text())
+            self.assertFalse((root / "state").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
