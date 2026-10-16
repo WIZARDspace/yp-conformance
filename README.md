@@ -15,6 +15,7 @@ It compares the hosted edition (https://flop.finance/intro/yellowpaper/) with th
 | `decision-undef` | a `D-xxxx` cited by an edition with no `## D-xxxx` heading in `decisions/` |
 | `param-undef` | an Appendix A parameter row whose name is not in the params YAML |
 | `rule-undef` | an `Rn.m` referenced in an edition but never defined there |
+| `status-mismatch` | an Appendix E item tagged `[PARTIAL]`/`[PLANNED]` whose Appendix H row (one citing it, or with a near-identical title) gives a different implementation status. A row covering several parts is read at the clause that cites the item. `[TBD]`/`[RATIFY]` are spec tags and are not compared |
 | `money-impact` | a rule that money-path vectors depend on (the official `evidence/money-path-v1.json`, by each vector's requirements, and `~/flop-money-path-corpus`, by its README table) whose text in `main` or hosted differs from the commit the vectors were written at. Baselines are cached in `~/.cache/yp-conformance/` |
 | `value-mismatch` | a restated parameter value (`` `name` = 600 ``, `= 7 d`, `= 75%`, `= 2/3`) that disagrees with the params YAML once units are converted (1 block = `block_time_seconds`) |
 | `symbol-undef` | a symbol in a rule's formula (mirror) glossed neither in that rule, its section, nor §1.1/§1.2; other glosses are listed, since they may carry another meaning (R1.2a's `R` vs §1.3's shard count) |
@@ -34,7 +35,7 @@ navigation and banners (the `IGNORE` list in `ypc.py`, one reason per entry), an
 
 ```sh
 python3 -I ypc.py           # live: fetch, check, report, alert on NEW findings
-python3 -I test_ypc.py      # 28 tests, stdlib only, no network
+python3 -I test_ypc.py      # 31 tests, stdlib only, no network
 ```
 
 - Each run writes `reports/latest.md` and `reports/latest.json`.

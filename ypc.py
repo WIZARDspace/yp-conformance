@@ -15,6 +15,8 @@ Checks (each finding carries a stable key, so a finding is alerted once):
   rule-undef       an R-id referenced in an edition but never defined there ("Rn.m — ")
   symbol-undef     a symbol in a rule's formula (mirror) glossed neither in that rule, its section,
                    nor §1.1/§1.2; where else it is glossed is listed, since that may be another meaning
+  status-mismatch  an Appendix E item tagged [PARTIAL]/[PLANNED] whose Appendix H row (citing it, or with a
+                   near-identical title) gives a different implementation status
   money-impact     a rule that money-path vectors (official corpus, ~/flop-money-path-corpus) depend
                    on, whose text in main or hosted differs from the commit the vectors were written at
   value-mismatch   a restated parameter value ("`name` = 600", "= 7 d", "= 75%") that disagrees with
@@ -249,7 +251,7 @@ class _HTMLBlocks(HTMLParser):
         elif tag == "tr" and self.cells is not None:
             text = " ".join(c for c in self.cells if c)
             if text:
-                self.blocks.append(Block(text, self.where, "tr"))
+                self.blocks.append(Block(text, self.where, "tr", raw="| " + " | ".join(self.cells) + " |"))
             self.cells = None
         elif tag in self.BLOCK and self.stack and self.stack[-1] == tag:
             self._flush(tag)
@@ -633,6 +635,61 @@ def money_impact(src: Sources, mb: list[Block], hb: list[Block]) -> list[Finding
     return out
 
 
+# --- Appendix E vs Appendix H status ---------------------------------------------------------
+
+E_ITEM = re.compile(r"^(E\.\d+) — (.*?)\s*\[(TBD|RATIFY|PARTIAL|PLANNED)\]")
+H_STATUS = re.compile(r"^\**(LIVE|PARTIAL|PLANNED|GAP|REMOVED|DECIDED|PENDING|PROPOSED)\b")
+# How much is built. E's TBD/RATIFY tags are about the spec, not the code, so they are not compared:
+# "mechanics LIVE, spec TBD" is consistent.
+BUILT = {"PLANNED": 0, "GAP": 0, "PARTIAL": 1, "LIVE": 2}
+STOP = {"the", "and", "for", "with", "not", "yet", "per", "its"}
+
+
+def _words(s: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", s.lower()) if len(w) > 2 and w not in STOP}
+
+
+def statuses(edition: str, blocks: list[Block]) -> list[Finding]:
+    items = {}
+    for b in blocks:
+        if m := E_ITEM.match(b.text):
+            items[m.group(1)] = (m.group(2).rstrip(" .`"), m.group(3))
+    rows = []
+    for b in blocks:
+        if b.kind != "tr" or not H_SECTION.match(b.where) or not b.raw:
+            continue
+        cells = [c.strip() for c in b.raw.strip().strip("|").split("|")]
+        status = next((c for c in cells[1:] if H_STATUS.match(c)), "")
+        if status:
+            rows.append((cells[0], status, b))
+    out: list[Finding] = []
+    for eid, (title, tag) in items.items():
+        if tag not in BUILT:
+            continue
+        for req, status, b in rows:
+            cites = re.search(rf"(?<![\w.]){re.escape(eid)}(?![\d])", b.raw) is not None
+            tw, rw = _words(title), _words(req)
+            if not cites and len(tw & rw) / max(1, len(tw | rw)) < 0.4:
+                continue  # neither cites the item nor shares most of its title
+            word = H_STATUS.match(status).group(1)  # the row's headline status
+            if cites:  # a row covering several parts states the cited part's own status in its clause
+                for clause in re.split(r";", " ".join(c for c in b.raw.strip().strip("|").split("|")[1:])):
+                    if re.search(rf"(?<![\w.]){re.escape(eid)}(?![\d])", clause):
+                        own = re.findall(r"\b(LIVE|PARTIAL|PLANNED|GAP)\b", clause)
+                        word = own[0] if own else word
+                        break
+            if word in BUILT and BUILT[word] != BUILT[tag]:
+                out.append(
+                    Finding(
+                        "status-mismatch",
+                        _label(b),
+                        f"{edition}: {eid} '{title[:60]}' is [{tag}] but Appendix H '{req[:60]}' says {word}",
+                        status[:300],
+                    )
+                )
+    return out
+
+
 def run_checks(src: Sources) -> list[Finding]:
     mb, hb = markdown_blocks(src.mirror_md), html_blocks(src.hosted_html)
     decisions, params = defined_decisions(src.decisions), yaml_params(src.params_yaml)
@@ -645,6 +702,8 @@ def run_checks(src: Sources) -> list[Finding]:
         + values("mirror", mb, vals, block_s)
         + values("hosted", hb, vals, block_s)
         + money_impact(src, mb, hb)
+        + statuses("mirror", mb)
+        + statuses("hosted", hb)
     )
 
 
@@ -743,7 +802,7 @@ def search_terms(f: Finding) -> tuple[set[str], set[str]]:
         text += " " + " ".join(a or b for a, b in CHANGED.findall(f.detail))
     elif f.kind == "drift-only":
         text += " " + f.detail
-    specific = set(DECISION.findall(text)) | set(INVARIANT.findall(text))
+    specific = set(DECISION.findall(text)) | set(INVARIANT.findall(text)) | set(re.findall(r"\bE\.\d+\b", f.summary))
     if f.kind == "money-impact":  # the vector ids are what a thread about these vectors would name
         specific |= set(re.findall(r"([a-z0-9]+(?:-[a-z0-9]+)+) \((?:landed|pending)\)", f.summary))
     for span in SPAN.findall(f.summary):

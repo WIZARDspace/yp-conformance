@@ -369,6 +369,59 @@ class MoneyImpact(unittest.TestCase):
         self.assertEqual(self.impact(MIRROR, HOSTED, packs), [])
 
 
+STATUS_MD = """\
+## Appendix E — Open Specification Items
+
+**E.27 — Session max-duration extension + re-attestation cadence wiring `[PARTIAL]`.** Bound specified.
+
+**E.53 — Re-execution checker lane `[PLANNED]`.** Not shipped.
+
+**E.31 — DA-loss terminal settlement split `[TBD]`.** Open.
+
+**E.60 — Fee router `[PARTIAL]`.** Some of it.
+
+### H.5 HTLC, invariants, sessions
+
+| Requirement / mechanism | Status |
+|---|---|
+| Session re-attestation cadence + max-duration extension | PLANNED |
+| Tier 3 re-execution / dispute game | PARTIAL: slashing LIVE; independent re-execution lane PLANNED (E.53) |
+| Terminal DA-loss settlement split | LIVE |
+| Settlement fee routing | LIVE (E.60) |
+"""
+
+
+class Statuses(unittest.TestCase):
+    def test_mismatches_and_their_exceptions(self):
+        got = sorted(f.summary for f in ypc.statuses("mirror", ypc.markdown_blocks(STATUS_MD)))
+        self.assertEqual(len(got), 2, got)
+        # E.27: title match, PARTIAL vs PLANNED. E.60: cited, its clause says LIVE.
+        self.assertTrue(got[0].startswith("mirror: E.27 ") and got[0].endswith("says PLANNED"), got)
+        self.assertTrue(got[1].startswith("mirror: E.60 ") and got[1].endswith("says LIVE"), got)
+        # Not flagged: E.53's own clause says PLANNED (the row headline PARTIAL covers more),
+        # and E.31 is [TBD], a spec tag that is not compared with implementation status.
+
+    def test_wired_for_both_editions(self):
+        hosted_h = (
+            "<h3>H.5 HTLC</h3><table><tr><th>Requirement / mechanism</th><th>Status</th></tr>"
+            "<tr><td>Settlement fee routing</td><td>LIVE (E.60)</td></tr></table>"
+            "<p><strong>E.60 — Fee router <code>[PARTIAL]</code>.</strong> Some.</p></main>"
+        )
+        fs = findings(mirror=MIRROR + "\n" + STATUS_MD, hosted=HOSTED.replace("</main>", hosted_h))
+        editions = sorted({f.summary.split(":")[0] for f in kinds(fs, "status-mismatch")})
+        self.assertEqual(editions, ["hosted", "mirror"])
+
+    def test_hosted_table_cells_are_kept(self):
+        html = (
+            "<main><h3>H.5 HTLC</h3><table><tr><th>Requirement / mechanism</th><th>Status</th><th>Code path</th></tr>"
+            "<tr><td>Settlement fee routing</td><td>LIVE</td><td>router · E.60</td></tr></table>"
+            "<p><strong>E.60 — Fee router <code>[PARTIAL]</code>.</strong> Some.</p></main>"
+        )
+        got = [f.summary for f in ypc.statuses("hosted", ypc.html_blocks(html))]
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("says LIVE", got[0])
+
+
 class Main(unittest.TestCase):
     def run_main(self, root: Path, fixture_dir: Path) -> subprocess.CompletedProcess:
         env = dict(
