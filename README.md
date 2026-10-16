@@ -15,15 +15,17 @@ It compares the hosted edition (https://flop.finance/intro/yellowpaper/) with th
 | `decision-undef` | a `D-xxxx` cited by an edition with no `## D-xxxx` heading in `decisions/` |
 | `param-undef` | an Appendix A parameter row whose name is not in the params YAML |
 | `rule-undef` | an `Rn.m` referenced in an edition but never defined there |
+| `symbol-undef` | a symbol in a rule's formula (mirror) glossed neither in that rule, its section, nor §1.1/§1.2; other glosses are listed, since they may carry another meaning (R1.2a's `R` vs §1.3's shard count) |
 
-Comparison ignores case, whitespace and punctuation. It skips mermaid diagrams, and the
-site's navigation and banners (the `IGNORE` list in `ypc.py`, one reason per entry).
+Comparison ignores case, whitespace and punctuation. It skips mermaid diagrams, the site's
+navigation and banners (the `IGNORE` list in `ypc.py`, one reason per entry), and Appendix H's
+`Code path · tracker` column, which the mirror removes by design.
 
 ## Running
 
 ```sh
 python3 -I ypc.py           # live: fetch, check, report, alert on NEW findings
-python3 -I test_ypc.py      # 13 tests, stdlib only, no network
+python3 -I test_ypc.py      # 15 tests, stdlib only, no network
 ```
 
 - Each run writes `reports/latest.md` and `reports/latest.json`.
@@ -45,6 +47,6 @@ the outputs.
 
 ## Not covered yet
 
-- Undefined symbols inside formulas (e.g. R1.2a's `R`).
+- Symbols glossed only in prose without backticks ("the foreign duration") still flag: a lead, not a verdict.
 - Contradictions between a normative section and an informative appendix.
 - Golden-vector generation for money rules (`~/flop-money-path-corpus` covers this by hand).

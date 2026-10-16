@@ -13,6 +13,8 @@ Checks (each finding carries a stable key, so a finding is alerted once):
   decision-undef   a D-id cited by an edition but defined by no `## D-xxxx` heading in decisions/
   param-undef      a parameter-table row in an edition whose name is not in the params YAML
   rule-undef       an R-id referenced in an edition but never defined there ("Rn.m — ")
+  symbol-undef     a symbol in a rule's formula (mirror) glossed neither in that rule, its section,
+                   nor §1.1/§1.2; where else it is glossed is listed, since that may be another meaning
 
 Output: reports/latest.md + reports/latest.json every run; NEW findings are appended to
 ~/YELLOWPAPER-ALERT.txt. Nothing is posted anywhere: findings are leads to verify by hand.
@@ -122,6 +124,7 @@ class Block:
     where: str  # nearest heading, for the reader
     kind: str  # "p", "li", "tr", "h"
     line: int = 0  # mirror line number (0 for hosted)
+    raw: str = ""  # mirror markdown, code spans intact (for the symbol check)
 
 
 def norm(t: str) -> str:
@@ -142,7 +145,7 @@ def markdown_blocks(md: str) -> list[Block]:
         nonlocal buf
         text = norm(" ".join(buf))
         if text and not re.fullmatch(r"[-:| ]+", text):
-            blocks.append(Block(text, where, kind, start))
+            blocks.append(Block(text, where, kind, start, " ".join(buf)))
         buf = []
 
     mermaid = False
@@ -173,7 +176,7 @@ def markdown_blocks(md: str) -> list[Block]:
             cells = [norm(c) for c in line.strip().strip("|").split("|")]
             text = " ".join(c for c in cells if c)
             if text and not re.fullmatch(r"[-: ]+", text):
-                blocks.append(Block(text, where, "tr", n))
+                blocks.append(Block(text, where, "tr", n, line))
             continue
         if re.match(r"^\s*(?:[-*+]|\d+\.) ", line) and not line.startswith("    "):
             flush()
@@ -409,10 +412,69 @@ def xref(edition: str, blocks: list[Block], decisions: set[str], params: set[str
     return out
 
 
+SPAN = re.compile(r"`([^`]+)`")
+FORMULA_OP = re.compile(r"[=<>≤≥+·×⌈⌊/∑≔−]")
+SYMBOL = re.compile(r"(?<![\w.])([A-Za-zα-ωΑ-Ω](?:_[A-Za-z0-9]+)*)(?![\w(])")
+SYMBOL_DEF = re.compile(r"^([A-Za-zα-ω](?:_[A-Za-z0-9]+)*)(?:\(([^)]*)\))?\s*[=≔]")
+FUNCS = {"log", "min", "max", "floor", "ceil", "sum", "mod", "len", "u32", "u64", "u128"}
+# A span that names rather than computes: a symbol, a ratio (`p/q`), or an interval (`[S_k, S_k + L_k)`).
+NAMING = re.compile(r"^(?:[^\s=<>≤≥≔≠+·×/⌈⌊]+(?:/[^\s=<>≤≥≔≠+·×/⌈⌊]+)?|[\[(][^=<>≤≥≔≠]*[\])])$")
+CENTRAL = ("1.1 ", "1.2 ")  # the glossary and the clocks table; 1.3 is acronyms, not symbols
+
+
+def _symbols(span: str) -> set[str]:
+    return {s for s in SYMBOL.findall(span) if s.lower() not in FUNCS and len(s) <= 12 and s[0] not in "Σ∑"}
+
+
+def symbols(blocks: list[Block]) -> list[Finding]:
+    """A symbol counts as glossed where a short non-relational code span names it ("rent rate `p/q`",
+    "setup fee `F`"), or where the rule itself defines it (`B_sk = …`, `R_sk(τ) = …`)."""
+    named: dict[str, set[int]] = {}
+    for i, b in enumerate(blocks):
+        for span in SPAN.findall(b.raw):
+            names = _symbols(span)
+            if m := SYMBOL_DEF.match(span.strip()):  # `B_sk = …` glosses B_sk for its whole section
+                named.setdefault(m.group(1), set()).add(i)
+            if len(names) <= 2 and NAMING.match(span.strip()):
+                for s in names:
+                    named.setdefault(s, set()).add(i)
+    out: list[Finding] = []
+    for i, b in enumerate(blocks):
+        rule = RULE_DEF_START.match(b.text) or RULE_DEF.search(b.text)
+        if not rule or not b.raw:
+            continue
+        used, local = set(), set()
+        for span in SPAN.findall(b.raw):
+            if m := SYMBOL_DEF.match(span.strip()):
+                local |= {m.group(1)} | _symbols(m.group(2) or "")  # a definition binds its arguments
+            if FORMULA_OP.search(span):
+                used |= {s for s in _symbols(span) if not (len(s) == 1 and s.islower() and f"_{s}" in b.raw)}
+        sec = lambda j: blocks[j].where
+        bad = sorted(
+            s
+            for s in used - local
+            if not any(j == i or sec(j) == b.where or sec(j).startswith(CENTRAL) for j in named.get(s, ()))
+        )
+        if bad:
+            elsewhere = "; ".join(
+                f"`{s}` glossed in: {', '.join(sorted({sec(j)[:50] for j in named[s]})[:3])}" for s in bad if s in named
+            )
+            syms = ", ".join(f"`{s}`" for s in bad)
+            out.append(
+                Finding(
+                    "symbol-undef",
+                    _label(b),
+                    f"{_label(b)}: {syms} used in a formula with no gloss in the rule, its section, or §1.1/§1.2",
+                    elsewhere or "glossed nowhere in the document",
+                )
+            )
+    return out
+
+
 def run_checks(src: Sources) -> list[Finding]:
     mb, hb = markdown_blocks(src.mirror_md), html_blocks(src.hosted_html)
     decisions, params = defined_decisions(src.decisions), yaml_params(src.params_yaml)
-    return drift(mb, hb) + xref("mirror", mb, decisions, params) + xref("hosted", hb, decisions, params)
+    return drift(mb, hb) + xref("mirror", mb, decisions, params) + xref("hosted", hb, decisions, params) + symbols(mb)
 
 
 # --- state, report, alert -----------------------------------------------------------------

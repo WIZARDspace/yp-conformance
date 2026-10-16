@@ -29,6 +29,19 @@ MIRROR = """\
 F_eff ≈ 2 · P_active · N
 ```
 
+## 1.1 Glossary
+
+| Term | Meaning |
+|---|---|
+| Escrow | the channel deposit `E` |
+
+## 12. Sessions
+
+- **R12.9 — Retention.** Retention `W` **MUST** exceed `D + 2·R`; settle pays `P ≤ E`, and the
+  tariff `B_k(τ) = c_k × τ` holds for slot `k` with `c_k` bytes; the stake `stake_i × (1.1 if i ∈ W)`.
+
+- **R12.10 — Escrow.** The escrow **MUST** hold `W + B_k`.
+
 ## Appendix A — Parameter Reference
 
 | Name | Value | Unit |
@@ -161,6 +174,14 @@ class Checks(unittest.TestCase):
             [f.summary for f in kinds(findings(mirror=mirror), "rule-undef")],
             ["hosted: R8.9 referenced, never defined"],
         )
+
+    def test_formula_symbols_without_a_gloss(self):
+        und = kinds(self.fs, "symbol-undef")
+        self.assertEqual(len(und), 1, [f.summary for f in und])
+        # D and R are never glossed; W is named in the rule, E in the §1.1 glossary, B_k and τ are
+        # defined by the rule itself, i is the index of stake_i, P is glossed nowhere either.
+        self.assertIn("`D`, `P`, `R` used in a formula", und[0].summary)
+        self.assertTrue(und[0].summary.startswith("R12.9 "))  # R12.10 uses B_k, defined in its section
 
     def test_parameter_row_missing_from_yaml_but_not_summary_rows(self):
         und = [f.summary for f in kinds(self.fs, "param-undef")]
