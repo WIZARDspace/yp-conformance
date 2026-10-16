@@ -263,6 +263,47 @@ class Values(unittest.TestCase):
             self.assertIn(shown, found[0].summary)
 
 
+ISSUES = [
+    ypc.Issue(162, "erratum: R1.2a coupling", "open", "WIZARDspace", "R1.2a uses n_max and R undefined"),
+    ypc.Issue(
+        165,
+        "edition drift",
+        "open",
+        "Tayadesu",
+        "D-0525 85/15; inference_fee_miner_share_ppt\nINV-M06 burn leg",
+        [("Tayadesu", "D-0525 85/15; inference_fee_miner_share_ppt"), ("WIZARDspace", "INV-M06 burn leg")],
+    ),
+    ypc.Issue(99, "unrelated", "closed", "someone", "R1.2a mentioned in passing; D-05250 only; xn_max no"),
+]
+
+
+class Duplicates(unittest.TestCase):
+    def test_specific_terms_decide_and_rule_ids_only_rank(self):
+        f = ypc.Finding("symbol-undef", "R1.2a", "R1.2a (mirror L203): `R`, `n_max` used in a formula", "")
+        self.assertEqual(ypc.search_terms(f), ({"n_max"}, {"R1.2a"}))
+        out = ypc.seen_in(f, ISSUES)
+        self.assertTrue(out.startswith("mentioned in #162"), out)
+        self.assertNotIn("#99", out)  # mentions R1.2a, but not n_max (and xn_max is not n_max)
+
+    def test_decision_and_invariant_ids_match_exactly(self):
+        d = ypc.Finding("decision-undef", "x", "hosted: D-0525 cited 10x, no `## D-0525` in decisions/", "")
+        self.assertIn("#165", ypc.seen_in(d, ISSUES))
+        self.assertNotIn("#99", ypc.seen_in(d, ISSUES))  # D-05250 is a different id
+        inv = ypc.Finding("drift", "INV-M06", "INV-M06 (mirror L1972): hosted text differs", "[-x-]{+burn+}")
+        self.assertEqual(ypc.seen_in(inv, ISSUES), "mentioned in #165 (open; INV-M06 by @WIZARDspace)")
+        self.assertIn("D-0525 by @Tayadesu", ypc.seen_in(d, ISSUES))  # credit goes to who wrote it
+
+    def test_no_match_and_rule_id_only_say_so(self):
+        f = ypc.Finding("symbol-undef", "R1.2a", "R1.2a (mirror L203): `v_turn` used in a formula", "")
+        self.assertEqual(ypc.seen_in(f, ISSUES), "no issue mentions v_turn (2 mention R1.2a)")
+        short = ypc.Finding("symbol-undef", "R1.2a", "R1.2a (mirror L203): `T`, `n` used in a formula", "")
+        self.assertTrue(ypc.seen_in(short, ISSUES).startswith("rule id only"))
+        bare = ypc.Finding(
+            "drift", "H.4", "H.4 Primitives (mirror L3804): hosted text differs", "[-drew,-]{+drew and+}"
+        )
+        self.assertEqual(ypc.seen_in(bare, ISSUES), "no searchable term (check by hand)")
+
+
 class Main(unittest.TestCase):
     def run_main(self, root: Path, fixture_dir: Path) -> subprocess.CompletedProcess:
         env = dict(
@@ -291,9 +332,23 @@ class Main(unittest.TestCase):
             self.assertEqual(third.returncode, 1)
             added = (root / "alert").read_text()[len(before) :]
             self.assertIn("NEW drift-only", added)
+            self.assertIn("no issue mentions D-0525", added)  # the fixture has no issues.json: an empty index
             self.assertIn("NEW decision-undef: hosted: D-0525", added)
             data = json.loads((root / "reports" / "latest.json").read_text())
             self.assertTrue(any(f["new"] for f in data["findings"]))
+
+    def test_failed_duplicate_lookup_still_alerts(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fx = fixture(root / "fx")
+            self.run_main(root, fx)
+            fixture(fx, hosted=HOSTED.replace("</main>", "<p>New text citing D-0525.</p></main>"))
+            (fx / "issues.json").write_text("not json")
+            r = self.run_main(root, fx)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            alert = (root / "alert").read_text()
+            self.assertIn("NEW decision-undef: hosted: D-0525", alert)
+            self.assertIn("duplicate check failed", alert)
 
     def test_broken_source_exits_2_and_alerts(self):
         with tempfile.TemporaryDirectory() as d:

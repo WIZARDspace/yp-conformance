@@ -58,6 +58,7 @@ RULE_DEF_START = re.compile(r"^(R\d+\.\d+[a-z]?)(?: —|\.? )")  # "R3.4a. …",
 RULE_DEF_INLINE = re.compile(r"(?:[.:;]\s)(R\d+\.\d+[a-z]?)\. (?=[A-Z])")  # "… prose. R7.1b. An …"
 RULE_REF = re.compile(r"\bR\d+\.\d+[a-z]?\b")
 DECISION = re.compile(r"\bD-0\d{3}\b")
+INVARIANT = re.compile(r"\bINV-[A-Z]*\d+\b")
 IDENT = re.compile(r"^[a-z][a-z0-9_]*_[a-z0-9_]+$")
 PAIR_MIN = 0.6  # below this similarity two blocks are reported as unrelated, not as an edit
 
@@ -294,7 +295,7 @@ def word_diff(a: str, b: str) -> str:
 
 
 def _label(b: Block) -> str:
-    rid = RULE_DEF_START.match(b.text) or RULE_DEF.search(b.text)
+    rid = RULE_DEF_START.match(b.text) or RULE_DEF.search(b.text) or re.match(rf"({INVARIANT.pattern})", b.text)
     base = rid.group(1) if rid else (b.where[:60] or "(top)")
     return f"{base} (mirror L{b.line})" if b.line else base
 
@@ -558,13 +559,14 @@ def now() -> str:
     return dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def report(findings: list[Finding], new: set[str], src: Sources, stamp: str) -> None:
+def report(findings: list[Finding], new: set[str], src: Sources, stamp: str, dup: dict[str, str] | None = None) -> None:
+    dup = dup or {}
     REPORTS.mkdir(parents=True, exist_ok=True)
     data = {
         "at": stamp,
         "mirror": src.mirror_sha,
         "hosted": HOSTED_URL,
-        "findings": [asdict(f) | {"new": f.key in new} for f in findings],
+        "findings": [asdict(f) | {"new": f.key in new, "seen_in": dup.get(f.key, "")} for f in findings],
     }
     (REPORTS / "latest.json").write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n")
     lines = [f"# Yellow Paper conformance — {stamp}", "", f"mirror `{src.mirror_sha[:12]}` vs hosted {HOSTED_URL}", ""]
@@ -577,9 +579,109 @@ def report(findings: list[Finding], new: set[str], src: Sources, stamp: str) -> 
             lines.append(f"- {'**NEW** ' if f.key in new else ''}{f.summary}  `{f.key}`")
             if f.detail and f.detail != f.where:
                 lines.append(f"  - {f.detail[:700]}")
+            if dup.get(f.key):
+                lines.append(f"  - duplicate check: {dup[f.key]}")
         lines.append("")
     lines.append("Leads only: verify each against both editions before citing it anywhere.")
     (REPORTS / "latest.md").write_text("\n".join(lines) + "\n")
+
+
+# --- duplicate check ----------------------------------------------------------------------
+
+
+@dataclass
+class Issue:
+    number: int
+    title: str
+    state: str
+    author: str
+    text: str  # title + body + every comment
+    parts: list[tuple[str, str]] | None = None  # (who wrote it, text): the body, then each comment
+
+    def by(self, term: str) -> list[str]:
+        """Who wrote a mention of term, in thread order, so credit goes to the right person."""
+        who = [a for a, t in (self.parts or [(self.author, self.text)]) if _mentions(t, term)]
+        return list(dict.fromkeys(who))
+
+
+def fetch_issues() -> list[Issue]:
+    """Every issue (no PRs) with all comments folded in: one index, matched locally."""
+    if FIXTURE:
+        p = Path(FIXTURE) / "issues.json"
+        return [Issue(**i) for i in json.loads(p.read_text())] if p.exists() else []
+
+    def lines(path: str, jq: str) -> list[dict]:
+        out = subprocess.run(
+            ["gh", "api", path, "--paginate", "--jq", jq], check=False, capture_output=True, text=True, timeout=180
+        )
+        if out.returncode != 0:
+            raise RuntimeError(f"gh api {path}: {out.stderr.strip()[:200]}")
+        return [json.loads(x) for x in out.stdout.splitlines() if x.strip()]
+
+    issues = lines(
+        f"repos/{REPO}/issues?state=all&per_page=100",
+        '.[]|select(.pull_request==null)|{n:.number,t:.title,b:(.body//""),s:.state,u:.user.login}',
+    )
+    comments = lines(
+        f"repos/{REPO}/issues/comments?per_page=100",
+        '.[]|{n:(.issue_url|split("/")|last|tonumber),b:(.body//""),u:.user.login}',
+    )
+    extra: dict[int, list[tuple[str, str]]] = {}
+    for c in comments:
+        extra.setdefault(c["n"], []).append((c["u"], c["b"]))
+    out = []
+    for i in issues:
+        parts = [(i["u"], i["t"] + "\n" + i["b"]), *extra.get(i["n"], [])]
+        out.append(Issue(i["n"], i["t"], i["s"], i["u"], "\n".join(t for _, t in parts), parts))
+    return out
+
+
+CHANGED = re.compile(r"\{\+(.*?)\+\}|\[-(.*?)-\]")
+
+
+def search_terms(f: Finding) -> tuple[set[str], set[str]]:
+    """(specific, context). A specific term (symbol, D-id, parameter) decides a match; a rule id only ranks it,
+    because R12.1a-style ids appear in dozens of unrelated issues."""
+    text = f.summary
+    if f.kind == "drift":  # only the changed words of a drift say what is new
+        text += " " + " ".join(a or b for a, b in CHANGED.findall(f.detail))
+    elif f.kind == "drift-only":
+        text += " " + f.detail
+    specific = set(DECISION.findall(text)) | set(INVARIANT.findall(text))
+    for span in SPAN.findall(f.summary):
+        specific |= {t for t in re.findall(r"[A-Za-z][A-Za-z0-9_]*", span) if "_" in t or len(t) >= 4}
+    if f.kind.startswith("drift"):
+        specific |= set(re.findall(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", text))
+    return specific, set(RULE_REF.findall(f.summary))
+
+
+def _mentions(text: str, term: str) -> bool:
+    return re.search(rf"(?<![\w.]){re.escape(term)}(?![\w])", text) is not None
+
+
+def seen_in(f: Finding, issues: list[Issue], limit: int = 4) -> str:
+    specific, context = search_terms(f)
+    if not specific and not context:
+        return "no searchable term (check by hand)"
+    scored = []
+    for i in issues:
+        hit_s = sorted(t for t in specific if _mentions(i.text, t))
+        hit_c = sorted(t for t in context if _mentions(i.text, t))
+        if hit_s or (not specific and hit_c):
+            scored.append((len(hit_s), len(hit_c), i, hit_s + hit_c))
+    if not scored:
+        terms = ", ".join(sorted(specific or context))
+        ctx = sum(1 for i in issues if any(_mentions(i.text, t) for t in context))
+        return f"no issue mentions {terms}" + (f" ({ctx} mention {', '.join(sorted(context))})" if ctx else "")
+    scored.sort(key=lambda s: (-s[0], -s[1], -s[2].number))
+
+    def credit(i: Issue, hits: list[str]) -> str:
+        return ", ".join(f"{t} by {'/'.join('@' + a for a in i.by(t)[:2])}" for t in hits)
+
+    shown = [f"#{i.number} ({i.state}; {credit(i, hits)})" for _, _, i, hits in scored[:limit]]
+    more = f" +{len(scored) - limit} more" if len(scored) > limit else ""
+    lead = "mentioned in " if specific else "rule id only (no specific term to search), in "
+    return lead + "; ".join(shown) + more
 
 
 def main() -> int:
@@ -595,7 +697,14 @@ def main() -> int:
     first_run = not STATE.exists()
     seen = set(json.loads(STATE.read_text())["seen"]) if not first_run else set()
     new = {f.key for f in findings} - seen
-    report(findings, new, src, stamp)
+    dup: dict[str, str] = {}
+    if new and not first_run:  # the index costs ~7 s and ~10 API calls, so only when there is news
+        try:
+            issues = fetch_issues()
+            dup = {f.key: seen_in(f, issues) for f in findings if f.key in new}
+        except Exception as e:  # noqa: BLE001 -- a failed lookup must not suppress the alert itself
+            dup = {k: f"duplicate check failed: {type(e).__name__}: {e}"[:200] for k in new}
+    report(findings, new, src, stamp, dup)
     STATE.write_text(json.dumps({"seen": sorted(seen | new), "at": stamp, "mirror": src.mirror_sha}) + "\n")
     print(f"{stamp} mirror={src.mirror_sha[:7]} findings={len(findings)} new={len(new)} first_run={first_run}")
     if not new:
@@ -611,6 +720,8 @@ def main() -> int:
             for f in findings:
                 if f.key in new:
                     fh.write(f"NEW {f.kind}: {f.summary}\n")
+                    if dup.get(f.key):
+                        fh.write(f"    {dup[f.key]}\n")
             fh.write(f"  report: {REPORTS / 'latest.md'}\n")
     return 1
 

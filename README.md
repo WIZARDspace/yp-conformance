@@ -18,6 +18,13 @@ It compares the hosted edition (https://flop.finance/intro/yellowpaper/) with th
 | `value-mismatch` | a restated parameter value (`` `name` = 600 ``, `= 7 d`, `= 75%`, `= 2/3`) that disagrees with the params YAML once units are converted (1 block = `block_time_seconds`) |
 | `symbol-undef` | a symbol in a rule's formula (mirror) glossed neither in that rule, its section, nor §1.1/§1.2; other glosses are listed, since they may carry another meaning (R1.2a's `R` vs §1.3's shard count) |
 
+**Duplicate check.** When a run has new findings, the agent indexes every yellowpaper issue
+and comment (~10 API calls, ~7 s) and appends to each alert where its specific terms
+(symbols, D-ids, INV-ids, parameter names) are already mentioned, credited to whoever wrote
+them: `mentioned in #165 (open; INV-M06 by @WIZARDspace)`. Rule ids alone only rank a match,
+since they appear in many unrelated issues; a finding with nothing specific says
+`rule id only` or `no searchable term`. A failed lookup is noted and never suppresses the alert.
+
 Comparison ignores case, whitespace and punctuation. It skips mermaid diagrams, the site's
 navigation and banners (the `IGNORE` list in `ypc.py`, one reason per entry), and Appendix H's
 `Code path · tracker` column, which the mirror removes by design.
@@ -26,7 +33,7 @@ navigation and banners (the `IGNORE` list in `ypc.py`, one reason per entry), an
 
 ```sh
 python3 -I ypc.py           # live: fetch, check, report, alert on NEW findings
-python3 -I test_ypc.py      # 19 tests, stdlib only, no network
+python3 -I test_ypc.py      # 23 tests, stdlib only, no network
 ```
 
 - Each run writes `reports/latest.md` and `reports/latest.json`.
