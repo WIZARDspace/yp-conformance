@@ -302,6 +302,10 @@ IGNORE = [
 ]
 
 
+# The mirror banner: "Appendix H's `Code path · tracker` column is removed" at publish time.
+H_SECTION = re.compile(r"^(Appendix H\b|H\.\d)")
+
+
 def ckey(text: str) -> str:
     """Comparison key: case, whitespace and punctuation are rendering, not content."""
     return re.sub(r"[\W_]+", "", text.lower())
@@ -341,7 +345,8 @@ def drift(mirror: list[Block], hosted: list[Block]) -> list[Finding]:
         used.add(best)
         h = h_only[best]
         if m.kind == "tr" and ckey(h.text).startswith(mk):
-            extended.setdefault(m.where, []).append(" ".join(m.text.split()[:6]))
+            if not H_SECTION.match(m.where):  # the mirror drops Appendix H's tracker column by design
+                extended.setdefault(m.where, []).append(" ".join(m.text.split()[:6]))
             continue
         findings.append(
             Finding("drift", _label(m), f"{_label(m)}: hosted text differs from mirror", word_diff(m.text, h.text))

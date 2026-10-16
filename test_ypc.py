@@ -36,6 +36,12 @@ F_eff ≈ 2 · P_active · N
 | <a id="param-audit_fee_split_ppm"></a>`audit_fee_split_ppm` | 10_000 | ppm |
 | `model_hash` | measured dm-verity root | §3.3 |
 
+## Appendix G — Extrinsic Index
+
+| Extrinsic | Pallet |
+|---|---|
+| claim_vested() | airdrop_vesting |
+
 ## Appendix H — Status
 
 | Requirement | Status |
@@ -57,6 +63,10 @@ HOSTED = """\
 <tr><td><code>audit_fee_split_ppm</code></td><td>10_000</td><td>ppm</td></tr>
 <tr><td><code>inference_fee_miner_share_ppt</code></td><td>850</td><td>ppt</td></tr>
 <tr><td><code>model_hash</code></td><td>measured dm-verity root</td><td>§3.3</td></tr>
+</table>
+<h2>Appendix G — Extrinsic Index</h2>
+<table><tr><th>Extrinsic</th><th>Pallet</th><th>Origin</th></tr>
+<tr><td>claim_vested()</td><td>airdrop_vesting</td><td>beneficiary (signed); vesting schedule must have matured past the cliff block</td></tr>
 </table>
 <h2>Appendix H — Status</h2>
 <table><tr><th>Requirement</th><th>Status</th><th>Code path</th></tr>
@@ -129,8 +139,12 @@ class Checks(unittest.TestCase):
     def test_extra_column_is_grouped_not_itemized(self):
         cols = kinds(self.fs, "drift-columns")
         self.assertEqual(len(cols), 1)
-        self.assertIn("Appendix H", cols[0].summary)
-        self.assertNotIn("Payout atomicity", " ".join(f.detail for f in kinds(self.fs, "drift-only")))
+        self.assertIn("Appendix G", cols[0].summary)
+        self.assertNotIn("claim_vested", " ".join(f.detail for f in kinds(self.fs, "drift-only")))
+
+    def test_appendix_h_tracker_column_is_expected(self):
+        self.assertNotIn("Payout atomicity", " ".join(f.summary + f.detail for f in self.fs))
+        self.assertFalse([f for f in kinds(self.fs, "drift-columns") if "Appendix H" in f.summary])
 
     def test_undefined_decision_only_in_hosted(self):
         und = kinds(self.fs, "decision-undef")
