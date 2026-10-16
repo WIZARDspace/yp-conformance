@@ -293,6 +293,16 @@ class Duplicates(unittest.TestCase):
         self.assertEqual(ypc.seen_in(inv, ISSUES), "mentioned in #165 (open; INV-M06 by @WIZARDspace)")
         self.assertIn("D-0525 by @Tayadesu", ypc.seen_in(d, ISSUES))  # credit goes to who wrote it
 
+    def test_money_impact_searches_vector_ids(self):
+        f = ypc.Finding(
+            "money-impact",
+            "R12.1d",
+            "R12.1d differs in hosted from b03378c, which official "
+            "force-dust (landed), cooperative-1000 (pending) were written against",
+            "",
+        )
+        self.assertEqual(ypc.search_terms(f)[0], {"force-dust", "cooperative-1000"})
+
     def test_no_match_and_rule_id_only_say_so(self):
         f = ypc.Finding("symbol-undef", "R1.2a", "R1.2a (mirror L203): `v_turn` used in a formula", "")
         self.assertEqual(ypc.seen_in(f, ISSUES), "no issue mentions v_turn (2 mention R1.2a)")
@@ -302,6 +312,61 @@ class Duplicates(unittest.TestCase):
             "drift", "H.4", "H.4 Primitives (mirror L3804): hosted text differs", "[-drew,-]{+drew and+}"
         )
         self.assertEqual(ypc.seen_in(bare, ISSUES), "no searchable term (check by hand)")
+
+
+class MoneyImpact(unittest.TestCase):
+    BASE = "b" * 40
+
+    def impact(self, mirror: str, hosted: str, packs: list[dict]) -> list[ypc.Finding]:
+        with tempfile.TemporaryDirectory() as d:
+            root = fixture(Path(d), mirror, hosted)
+            (root / "money").mkdir()
+            (root / "money" / "packs.json").write_text(json.dumps(packs))
+            (root / "money" / f"{self.BASE}.md").write_text(MIRROR)  # the vectors were written at MIRROR
+            ypc.FIXTURE = str(root)
+            try:
+                src = ypc.fetch()
+                return ypc.money_impact(src, ypc.markdown_blocks(src.mirror_md), ypc.html_blocks(src.hosted_html))
+            finally:
+                ypc.FIXTURE = None
+
+    def test_vectors_on_a_changed_rule_are_named(self):
+        packs = [
+            {"corpus": "official", "rule": "R8.7", "vectors": ["force-dust (landed)"], "baseline": self.BASE},
+            {"corpus": "official", "rule": "R8.7", "vectors": ["force-full (landed)"], "baseline": self.BASE},
+            {"corpus": "official", "rule": "R8.8", "vectors": ["unchanged (landed)"], "baseline": self.BASE},
+        ]
+        fs = self.impact(MIRROR, HOSTED, packs)
+        self.assertEqual(len(fs), 1, [f.summary for f in fs])  # R8.7 changed in hosted only; R8.8 did not
+        self.assertIn("R8.7 differs in hosted", fs[0].summary)
+        self.assertIn("force-dust (landed), force-full (landed)", fs[0].summary)
+        self.assertIn("block rewards", fs[0].detail)
+
+    def test_change_in_main_and_removed_rule(self):
+        mirror = MIRROR.replace("Credit stays per account", "Credit moves between accounts")
+        packs = [{"corpus": "mine", "rule": "R8.8", "vectors": ["#80"], "baseline": self.BASE}]
+        fs = self.impact(mirror, HOSTED.replace("<li><strong>R8.8.</strong>", "<li><strong>Gone.</strong>"), packs)
+        summaries = sorted(f.summary for f in fs)
+        self.assertEqual(len(summaries), 2, summaries)
+        self.assertTrue(summaries[0].startswith("R8.8 differs in main from bbbbbbb"), summaries)
+        self.assertTrue(summaries[1].startswith("R8.8 is gone from hosted; mine #80 depend on it"), summaries)
+
+    def test_wired_into_run_checks(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = fixture(Path(d))
+            (root / "money").mkdir()
+            pack = {"corpus": "official", "rule": "R8.7", "vectors": ["v (landed)"], "baseline": self.BASE}
+            (root / "money" / "packs.json").write_text(json.dumps([pack]))
+            (root / "money" / f"{self.BASE}.md").write_text(MIRROR)
+            ypc.FIXTURE = str(root)
+            try:
+                self.assertEqual(len(kinds(ypc.run_checks(ypc.fetch()), "money-impact")), 1)
+            finally:
+                ypc.FIXTURE = None
+
+    def test_rule_absent_at_baseline_is_skipped(self):
+        packs = [{"corpus": "mine", "rule": "R99.1", "vectors": ["#1"], "baseline": self.BASE}]
+        self.assertEqual(self.impact(MIRROR, HOSTED, packs), [])
 
 
 class Main(unittest.TestCase):

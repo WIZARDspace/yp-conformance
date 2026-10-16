@@ -15,6 +15,8 @@ Checks (each finding carries a stable key, so a finding is alerted once):
   rule-undef       an R-id referenced in an edition but never defined there ("Rn.m — ")
   symbol-undef     a symbol in a rule's formula (mirror) glossed neither in that rule, its section,
                    nor §1.1/§1.2; where else it is glossed is listed, since that may be another meaning
+  money-impact     a rule that money-path vectors (official corpus, ~/flop-money-path-corpus) depend
+                   on, whose text in main or hosted differs from the commit the vectors were written at
   value-mismatch   a restated parameter value ("`name` = 600", "= 7 d", "= 75%") that disagrees with
                    the params YAML, the document's machine-checkable numeric contract
 
@@ -538,6 +540,99 @@ def values(edition: str, blocks: list[Block], vals: dict[str, tuple[str, str]], 
     return out
 
 
+# --- money-rule impact --------------------------------------------------------------------
+
+CORPUS_README = Path(os.environ.get("YPC_CORPUS", Path.home() / "flop-money-path-corpus" / "README.md"))
+CACHE = Path(os.environ.get("YPC_CACHE", Path.home() / ".cache" / "yp-conformance"))
+ID_START = re.compile(r"^(R\d+\.\d+[a-z]?|E\.\d+)(?: —|\.? )")
+
+
+@dataclass
+class Pack:
+    corpus: str  # which corpus the vectors belong to
+    rule: str  # one rule the vectors depend on
+    vectors: list[str]
+    baseline: str  # full mirror sha the vectors were written against
+
+
+def rule_texts(blocks: list[Block]) -> dict[str, str]:
+    """Rule or E-item id -> the text of the block that defines it (the first block starting with the id)."""
+    out: dict[str, str] = {}
+    for b in blocks:
+        m = ID_START.match(b.text)
+        if m and b.kind != "h" and m.group(1) not in out:
+            out[m.group(1)] = b.text
+    return out
+
+
+def packs_live() -> list[Pack]:
+    packs: list[Pack] = []
+    # The official corpus: each vector lists its requirements. Its own `source` pin is an internal
+    # flop-core commit, so the public baseline is the mirror commit that last published the file.
+    base = gh_json(f"repos/{REPO}/commits?path=evidence/money-path-v1.json&per_page=1")[0]["sha"]
+    ev = json.loads(gh_raw("evidence/money-path-v1.json", base))
+    by_rule: dict[str, list[str]] = {}
+    for v in ev["vectors"]:
+        for r in v.get("decision", {}).get("requirements", []):
+            by_rule.setdefault(r, []).append(f"{v['id']} ({v['status']})")
+    packs += [Pack("official money-path-v1", r, vs, base) for r, vs in sorted(by_rule.items())]
+    # The user's corpus: README pins one mirror commit and maps each pack to its rules.
+    if CORPUS_README.exists():
+        readme = CORPUS_README.read_text()
+        pin = re.search(r"flop-labs/yellowpaper@([0-9a-f]{7,40})", readme)
+        if pin:
+            full = gh_json(f"repos/{REPO}/commits/{pin.group(1)}")["sha"]
+            for pack, rules in re.findall(r"(?m)^\| (#\d+) \| ([^|]+) \|", readme):
+                for r in sorted(set(RULE_REF.findall(rules))):
+                    packs.append(Pack("flop-money-path-corpus", r, [pack], full))
+    return packs
+
+
+def baseline_md(sha: str) -> str:
+    """The mirror's yellowpaper.md at a commit; commits never change, so it is cached on disk for good."""
+    p = CACHE / f"{sha}.md"
+    if not p.exists():
+        CACHE.mkdir(parents=True, exist_ok=True)
+        p.write_text(gh_raw("yellowpaper.md", sha))
+    return p.read_text()
+
+
+def money_impact(src: Sources, mb: list[Block], hb: list[Block]) -> list[Finding]:
+    if FIXTURE:
+        d = Path(FIXTURE) / "money"
+        if not d.exists():
+            return []
+        packs = [Pack(**p) for p in json.loads((d / "packs.json").read_text())]
+        load = lambda sha: (d / f"{sha}.md").read_text()
+    else:
+        packs, load = packs_live(), baseline_md
+    now = {"main": rule_texts(mb), "hosted": rule_texts(hb)}
+    bases: dict[str, dict[str, str]] = {}
+    grouped: dict[tuple[str, str, str, str], list[str]] = {}
+    for p in packs:
+        if p.baseline not in bases:
+            bases[p.baseline] = rule_texts(markdown_blocks(load(p.baseline)))
+        grouped.setdefault((p.corpus, p.rule, p.baseline, ""), []).extend(p.vectors)
+    out: list[Finding] = []
+    for (corpus, rule, base, _), vectors in grouped.items():
+        old = bases[base].get(rule)
+        if old is None:
+            continue  # the rule is not defined at the baseline either: nothing to compare
+        for edition, texts in now.items():
+            if edition == "main" and base == src.mirror_sha:
+                continue
+            new = texts.get(rule)
+            who = f"{corpus} {', '.join(vectors)}"
+            if new is None:
+                out.append(
+                    Finding("money-impact", rule, f"{rule} is gone from {edition}; {who} depend on it", old[:300])
+                )
+            elif ckey(new) != ckey(old):
+                summary = f"{rule} differs in {edition} from {base[:7]}, which {who} were written against"
+                out.append(Finding("money-impact", rule, summary, word_diff(old, new)[:600]))
+    return out
+
+
 def run_checks(src: Sources) -> list[Finding]:
     mb, hb = markdown_blocks(src.mirror_md), html_blocks(src.hosted_html)
     decisions, params = defined_decisions(src.decisions), yaml_params(src.params_yaml)
@@ -549,6 +644,7 @@ def run_checks(src: Sources) -> list[Finding]:
         + symbols(mb)
         + values("mirror", mb, vals, block_s)
         + values("hosted", hb, vals, block_s)
+        + money_impact(src, mb, hb)
     )
 
 
@@ -648,6 +744,8 @@ def search_terms(f: Finding) -> tuple[set[str], set[str]]:
     elif f.kind == "drift-only":
         text += " " + f.detail
     specific = set(DECISION.findall(text)) | set(INVARIANT.findall(text))
+    if f.kind == "money-impact":  # the vector ids are what a thread about these vectors would name
+        specific |= set(re.findall(r"([a-z0-9]+(?:-[a-z0-9]+)+) \((?:landed|pending)\)", f.summary))
     for span in SPAN.findall(f.summary):
         specific |= {t for t in re.findall(r"[A-Za-z][A-Za-z0-9_]*", span) if "_" in t or len(t) >= 4}
     if f.kind.startswith("drift"):
