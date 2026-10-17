@@ -35,15 +35,16 @@ navigation and banners (the `IGNORE` list in `ypc.py`, one reason per entry), an
 
 ```sh
 python3 -I ypc.py           # live: fetch, check, report, alert on NEW findings
-python3 -I test_ypc.py      # 31 tests, stdlib only, no network
+python3 -I test_ypc.py      # 33 tests, stdlib only, no network
 ```
 
 - Each run writes `reports/latest.md` and `reports/latest.json`.
 - Findings not seen in an earlier run (`~/.yp-conformance.state`) are appended to
   `~/YELLOWPAPER-ALERT.txt`.
 - The first run records a baseline and does not itemise it.
-- Exit codes: 0 = nothing new, 1 = new findings, 2 = the check broke. A broken check also
-  writes `CHECK BROKE` to the alert file.
+- Exit codes: 0 = nothing new, 1 = new findings, 2 = the check broke, 3 = offline. A broken check
+  writes `CHECK BROKE` to the alert file at once. No network (sleep, an outage) is logged only;
+  it alerts `OFFLINE for N h` once after 6 hours, and `Back online` when checks resume.
 
 `YPC_FIXTURE=<dir>` reads `yellowpaper.md`, `hosted.html`, `params.yaml` and `decisions/*.md`
 from a directory instead of the network. `YPC_STATE`, `YPC_ALERT` and `YPC_REPORTS` redirect

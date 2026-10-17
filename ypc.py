@@ -28,7 +28,8 @@ Output: reports/latest.md + reports/latest.json every run; NEW findings are appe
 Testing: YPC_FIXTURE=<dir> reads yellowpaper.md, hosted.html, params.yaml and decisions/*.md
 from <dir> instead of the network; YPC_STATE / YPC_ALERT / YPC_REPORTS redirect the outputs.
 
-Exit: 0 = nothing new, 1 = new findings, 2 = the check itself broke.
+Exit: 0 = nothing new, 1 = new findings, 2 = the check itself broke, 3 = offline (alerted only after
+OFFLINE_ALERT_HOURS without a successful run).
 """
 
 from __future__ import annotations
@@ -40,8 +41,10 @@ import html
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
 from fractions import Fraction
@@ -56,6 +59,8 @@ STATE = Path(os.environ.get("YPC_STATE", Path.home() / ".yp-conformance.state"))
 ALERT = Path(os.environ.get("YPC_ALERT", Path.home() / "YELLOWPAPER-ALERT.txt"))
 REPORTS = Path(os.environ.get("YPC_REPORTS", HERE / "reports"))
 FIXTURE = os.environ.get("YPC_FIXTURE")
+OFFLINE = Path(os.environ.get("YPC_OFFLINE", Path.home() / ".yp-conformance.offline"))
+OFFLINE_ALERT_HOURS = 6  # a sleep or a short outage stays quiet; a day without checks does not
 
 RULE_DEF = re.compile(r"\b(R\d+\.\d+[a-z]?) — ")
 RULE_DEF_START = re.compile(r"^(R\d+\.\d+[a-z]?)(?: —|\.? )")  # "R3.4a. …", "R1.2a — …", table cell
@@ -102,6 +107,8 @@ def gh_json(path: str):
 def fetch() -> Sources:
     if FIXTURE:
         d = Path(FIXTURE)
+        if (d / "offline").exists():  # tests: stand in for a dropped network
+            raise RuntimeError("gh api repos/flop-labs/yellowpaper/commits/main: error connecting to api.github.com")
         return Sources(
             (d / "yellowpaper.md").read_text(),
             (d / "hosted.html").read_text(),
@@ -711,7 +718,53 @@ def run_checks(src: Sources) -> list[Finding]:
 
 
 def now() -> str:
-    return dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return os.environ.get("YPC_NOW") or dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+NETWORK = re.compile(
+    r"error connecting|could not resolve|name resolution|network is unreachable|timed? ?out|connection (refused|reset)"
+    r"|no route to host|urlopen error",
+    re.IGNORECASE,
+)
+
+
+def is_offline(e: Exception) -> bool:
+    if isinstance(e, (urllib.error.URLError, socket.timeout, ConnectionError, subprocess.TimeoutExpired)):
+        return True
+    return NETWORK.search(str(e)) is not None
+
+
+def _hours(a: str, b: str) -> float:
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    return (dt.datetime.strptime(b, fmt) - dt.datetime.strptime(a, fmt)).total_seconds() / 3600
+
+
+def offline(stamp: str, e: Exception) -> int:
+    """Log every offline run; alert once, and only when the outage has lasted OFFLINE_ALERT_HOURS."""
+    st = json.loads(OFFLINE.read_text()) if OFFLINE.exists() else {"since": stamp, "alerted": False}
+    gone = _hours(st["since"], stamp)
+    if not st["alerted"] and gone >= OFFLINE_ALERT_HOURS:
+        with ALERT.open("a") as fh:
+            fh.write(
+                f"\n== {stamp} yp-conformance\nOFFLINE for {gone:.0f} h (since {st['since']}): no checks have run. "
+                f"Last error: {str(e)[:160]}\n"
+            )
+        st["alerted"] = True
+    OFFLINE.write_text(json.dumps(st) + "\n")
+    print(f"{stamp} offline ({gone:.1f} h): {str(e)[:120]}", file=sys.stderr)
+    return 3
+
+
+def back_online(stamp: str) -> None:
+    if not OFFLINE.exists():
+        return
+    st = json.loads(OFFLINE.read_text())
+    if st.get("alerted"):
+        with ALERT.open("a") as fh:
+            fh.write(
+                f"\n== {stamp} yp-conformance\nBack online after {_hours(st['since'], stamp):.0f} h; checks resumed.\n"
+            )
+    OFFLINE.unlink()
 
 
 def report(findings: list[Finding], new: set[str], src: Sources, stamp: str, dup: dict[str, str] | None = None) -> None:
@@ -847,10 +900,13 @@ def main() -> int:
         src = fetch()
         findings = run_checks(src)
     except Exception as e:  # noqa: BLE001 -- a broken check must be loud, not silent
+        if is_offline(e):  # no network is not a broken check: stay quiet unless it lasts
+            return offline(stamp, e)
         with ALERT.open("a") as fh:
             fh.write(f"\n== {stamp} yp-conformance\nCHECK BROKE: {type(e).__name__}: {e}\n")
         print(f"{stamp} broke: {e}", file=sys.stderr)
         return 2
+    back_online(stamp)
     first_run = not STATE.exists()
     seen = set(json.loads(STATE.read_text())["seen"]) if not first_run else set()
     new = {f.key for f in findings} - seen

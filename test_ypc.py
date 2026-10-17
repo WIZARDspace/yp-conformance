@@ -423,14 +423,18 @@ class Statuses(unittest.TestCase):
 
 
 class Main(unittest.TestCase):
-    def run_main(self, root: Path, fixture_dir: Path) -> subprocess.CompletedProcess:
+    def run_main(self, root: Path, fixture_dir: Path, now: str | None = None) -> subprocess.CompletedProcess:
         env = dict(
             os.environ,
             YPC_FIXTURE=str(fixture_dir),
             YPC_STATE=str(root / "state"),
             YPC_ALERT=str(root / "alert"),
             YPC_REPORTS=str(root / "reports"),
+            YPC_OFFLINE=str(root / "offline"),
         )
+        env.pop("YPC_NOW", None)
+        if now:
+            env["YPC_NOW"] = now
         return subprocess.run(
             [sys.executable, "-I", str(HERE / "ypc.py")], env=env, capture_output=True, text=True, check=False
         )
@@ -467,6 +471,38 @@ class Main(unittest.TestCase):
             alert = (root / "alert").read_text()
             self.assertIn("NEW decision-undef: hosted: D-0525", alert)
             self.assertIn("duplicate check failed", alert)
+
+    def test_offline_is_quiet_then_alerts_once_then_recovers(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fx = fixture(root / "fx")
+            self.run_main(root, fx)  # baseline
+            before = (root / "alert").read_text()
+            (fx / "offline").write_text("")
+            for at, code in [("2026-10-17T02:37:01Z", 3), ("2026-10-17T05:37:01Z", 3)]:
+                self.assertEqual(self.run_main(root, fx, now=at).returncode, code)
+            self.assertEqual((root / "alert").read_text(), before)  # a few hours offline: silent
+            self.assertEqual(self.run_main(root, fx, now="2026-10-17T08:37:01Z").returncode, 3)
+            self.assertEqual(self.run_main(root, fx, now="2026-10-17T09:37:01Z").returncode, 3)
+            added = (root / "alert").read_text()[len(before) :]
+            self.assertEqual(added.count("OFFLINE for 6 h (since 2026-10-17T02:37:01Z)"), 1, added)
+            self.assertNotIn("CHECK BROKE", added)
+            (fx / "offline").unlink()
+            self.assertEqual(self.run_main(root, fx, now="2026-10-17T10:37:01Z").returncode, 0)
+            self.assertIn("Back online after 8 h", (root / "alert").read_text())
+            self.assertFalse((root / "offline").exists())
+
+    def test_short_outage_recovers_silently(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fx = fixture(root / "fx")
+            self.run_main(root, fx)
+            before = (root / "alert").read_text()
+            (fx / "offline").write_text("")
+            self.run_main(root, fx, now="2026-10-17T02:37:01Z")
+            (fx / "offline").unlink()
+            self.assertEqual(self.run_main(root, fx, now="2026-10-17T03:37:01Z").returncode, 0)
+            self.assertEqual((root / "alert").read_text(), before)
 
     def test_broken_source_exits_2_and_alerts(self):
         with tempfile.TemporaryDirectory() as d:
