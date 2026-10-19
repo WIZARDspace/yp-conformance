@@ -16,7 +16,7 @@ It compares the hosted edition (https://flop.finance/intro/yellowpaper/) with th
 | `param-undef` | an Appendix A parameter row whose name is not in the params YAML |
 | `rule-undef` | an `Rn.m` referenced in an edition but never defined there |
 | `status-mismatch` | an Appendix E item tagged `[PARTIAL]`/`[PLANNED]` whose Appendix H row (one citing it, or with a near-identical title) gives a different implementation status. A row covering several parts is read at the clause that cites the item. `[TBD]`/`[RATIFY]` are spec tags and are not compared |
-| `money-impact` | a rule that money-path vectors depend on (the official `evidence/money-path-v1.json`, by each vector's requirements, and `~/flop-money-path-corpus`, by its README table) whose text in `main` or hosted differs from the commit the vectors were written at. Baselines are cached in `~/.cache/yp-conformance/` |
+| `money-impact` | a rule that money-path vectors depend on (the official `evidence/money-path-v1.json`, by each vector's requirements, and [flop-money-path-corpus](https://github.com/WIZARDspace/flop-money-path-corpus), by its README table, if checked out at `~/flop-money-path-corpus` or `$YPC_CORPUS`) whose text in `main` or hosted differs from the commit the vectors were written at. Baselines are cached in `~/.cache/yp-conformance/` |
 | `value-mismatch` | a restated parameter value (`` `name` = 600 ``, `= 7 d`, `= 75%`, `= 2/3`) that disagrees with the params YAML once units are converted (1 block = `block_time_seconds`) |
 | `symbol-undef` | a symbol in a rule's formula (mirror) glossed neither in that rule, its section, nor §1.1/§1.2; other glosses are listed, since they may carry another meaning (R1.2a's `R` vs §1.3's shard count) |
 
@@ -30,6 +30,11 @@ since they appear in many unrelated issues; a finding with nothing specific says
 Comparison ignores case, whitespace and punctuation. It skips mermaid diagrams, the site's
 navigation and banners (the `IGNORE` list in `ypc.py`, one reason per entry), and Appendix H's
 `Code path · tracker` column, which the mirror removes by design.
+
+## Requirements
+
+- Python 3.11+ (stdlib only, nothing to install)
+- [`gh`](https://cli.github.com/), authenticated (`gh auth login`); it reads the public mirror through the GitHub API
 
 ## Running
 
@@ -47,14 +52,16 @@ python3 -I test_ypc.py      # 33 tests, stdlib only, no network
   it alerts `OFFLINE for N h` once after 6 hours, and `Back online` when checks resume.
 
 `YPC_FIXTURE=<dir>` reads `yellowpaper.md`, `hosted.html`, `params.yaml` and `decisions/*.md`
-from a directory instead of the network. `YPC_STATE`, `YPC_ALERT` and `YPC_REPORTS` redirect
-the outputs.
+from a directory instead of the network. `YPC_STATE`, `YPC_ALERT`, `YPC_REPORTS`, `YPC_OFFLINE`,
+`YPC_CORPUS` and `YPC_CACHE` redirect the files it reads and writes.
 
 ## Schedule
 
-- cron: `37 * * * *` (hourly), log in `cron.log`.
-- `~/boot-catchup.sh` lane `yp-conformance` (70 min) reruns it after a sleep or a power-off.
-- To stop it, remove both entries.
+Hourly from cron, for example:
+
+```cron
+37 * * * * /usr/bin/python3 -I /path/to/yp-conformance/ypc.py >> /path/to/yp-conformance/cron.log 2>&1
+```
 
 ## Not covered yet
 
@@ -63,4 +70,8 @@ the outputs.
   need a reader. Only the measurable slice (restated values) is automated.
 - Values restated without `=` ("**7 days** ([`channel_dispute_window_blocks`])") are not checked.
 - Recomputing vectors under a changed rule: `money-impact` says which vectors rest on changed text;
-  the new expected balances are still worked out by hand (`~/flop-money-path-corpus`).
+  the new expected balances are still worked out by hand (flop-money-path-corpus).
+
+## License
+
+MIT, see `LICENSE`.

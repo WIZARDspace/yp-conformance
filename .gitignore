@@ -1,3 +1,4 @@
 reports/
 cron.log
 __pycache__/
+.ruff_cache/
