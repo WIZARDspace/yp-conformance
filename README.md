@@ -55,6 +55,22 @@ python3 -I test_ypc.py      # 33 tests, stdlib only, no network
 from a directory instead of the network. `YPC_STATE`, `YPC_ALERT`, `YPC_REPORTS`, `YPC_OFFLINE`,
 `YPC_CORPUS` and `YPC_CACHE` redirect the files it reads and writes.
 
+## Live chain checks (`onchain/`)
+
+Does the running testnet do what the Yellow Paper says? Both are read-only and need no key or FLOP.
+
+```sh
+cd onchain && npm install && pip install pyyaml
+python3 params_check.py                 # published parameters vs runtime constants, at one finalized block
+node settle_check.mjs --blocks 600      # every settlement vs R12.1a's exact 85/15 split and 1% audit earmark
+python3 test_onchain.py                 # tests, no network
+```
+
+`params_check.py` uses the chain item each parameter names under `on_chain:` in the params YAML. Its checks
+stop there: parameters marked `source_only` are counted, not checked. `settle_check.mjs` recomputes each payout
+from the escrow (cooperative close) or the stored tariff (unilateral close). It does not check refunds, or that
+the claimed work was done. Both exit 1 on a mismatch and 2 if the check broke.
+
 ## Schedule
 
 Hourly from cron, for example:
