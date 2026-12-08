@@ -12,12 +12,12 @@ value and, where Appendix A of the hosted edition states one, the hosted value.
   uncompared no numeric value, or a unit/encoding this does not convert
 Parameters the YAML marks `source_only` have no chain item and are only counted.
 
-Usage: params_check.py [--rpc URL] [--snapshot F] [--params F] [--hosted F] [--json]
-Exit: 0 = no differs/absent, 1 = some, 2 = the check broke.
+Usage: params_check.py [--rpc URL] [--snapshot F] [--params F] [--hosted F] [--min-compared N] [--json]
+Exit: 0 = no differs/absent, 1 = some, 2 = the check broke or compared fewer than --min-compared items.
 """
 from __future__ import annotations
 
-import argparse, html, json, os, re, shutil, subprocess, sys, urllib.request
+import argparse, html, json, os, re, shutil, subprocess, sys, time, urllib.error, urllib.request
 from fractions import Fraction
 from pathlib import Path
 
@@ -26,6 +26,7 @@ import yaml
 HERE = Path(__file__).resolve().parent
 HOSTED = "https://flop.finance/intro/yellowpaper/"
 RPC = "https://testnet.flop.network/"
+MIN_COMPARED = 80  # 95 on 2026-12-08; far fewer means the YAML or the runtime changed shape, not that all is well
 
 
 def number(x) -> Fraction | None:
@@ -116,13 +117,24 @@ def compare(doc: dict, hosted: dict[str, str], snap: dict) -> tuple[list[dict], 
 def read(path: str | None, url: str) -> str:
     if path:
         return Path(path).read_text()
-    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=60).read().decode()
+    for i in range(4):
+        try:
+            return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=60).read().decode()
+        except urllib.error.HTTPError as ex:
+            if ex.code < 500 and ex.code != 429 or i == 3:
+                raise
+        except OSError:
+            if i == 3:
+                raise
+        time.sleep(2 * (i + 1))
+    raise AssertionError("unreachable")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     for a in ("rpc", "snapshot", "params", "hosted"):
         ap.add_argument("--" + a, default=RPC if a == "rpc" else None)
+    ap.add_argument("--min-compared", type=int, default=MIN_COMPARED)
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
     doc = yaml.safe_load(read(a.params, "https://raw.githubusercontent.com/flop-labs/yellowpaper/main/params/flop-protocol-params.yaml"))
@@ -151,12 +163,15 @@ def main() -> int:
         for r in rows:
             if r["status"] != "ok":
                 print(f"{r['status']:10} {r['name']} [{r['unit']}] {r['site']}: chain {r['chain']} | mirror {r['mirror']} hosted {r['hosted']} (expect {r.get('expect')}) {r['decision'] or ''} {'PENDING '+str(r['pending']) if r['pending'] else ''}")
+    compared = sum(r["status"] in ("ok", "stale-doc", "differs") for r in rows)
+    if compared < a.min_compared:
+        raise RuntimeError(f"only {compared} items compared, expected at least {a.min_compared}")
     return int(any(r["status"] in ("differs", "absent") for r in rows))
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, RuntimeError, ValueError, KeyError, yaml.YAMLError, subprocess.TimeoutExpired) as ex:
+    except Exception as ex:  # any crash is 2: Python's own exit status for one is 1, which here means a mismatch
         print(f"broke: {type(ex).__name__}: {ex}", file=sys.stderr)
         raise SystemExit(2)

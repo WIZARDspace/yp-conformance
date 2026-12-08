@@ -1,13 +1,19 @@
 // Read-only: check every settlement in the last N finalized blocks against R12.1a (85/15 split, 1% audit from the validator leg, no burn).
-// Usage: node settle_check.mjs [--blocks 500] [--rpc URL] [--end BLOCK]     exit 0 = all match, 1 = a mismatch, 2 = broke or blocks unread
-import { ApiPromise, HttpProvider } from "@polkadot/api";
-import { judge } from "./split.mjs";
+// Usage: node settle_check.mjs [--blocks 500] [--rpc URL] [--end BLOCK]     exit 0 = all match, 1 = a mismatch,
+// 2 = broke, blocks unread, or too few settlements checked
+const broke = (why) => { console.error(`broke: ${why}`); process.exit(2); };
+process.on("uncaughtException", (e) => broke(e?.message ?? e)); // Node's own exit status for a crash is 1, which here means a mismatch
+process.on("exit", (c) => { if (c === 13) { console.error("broke: could not connect"); process.exitCode = 2; } }); // polkadot.js gave up: await never settled
+const { ApiPromise, HttpProvider } = await import("@polkadot/api");
+const { judge, exitCode } = await import("./split.mjs");
 const arg = (k, d) => { const i = process.argv.indexOf("--" + k); return i < 0 ? d : process.argv[i + 1]; };
+const int = (k, d) => { const v = arg(k, d); if (v !== null && !/^[1-9]\d*$/.test(String(v))) broke(`--${k} must be a positive integer`); return v === null ? null : +v; };
+const N = int("blocks", 500), END = int("end", null);
 const api = await ApiPromise.create({ provider: new HttpProvider(arg("rpc", "https://testnet.flop.network/"), {}, 30000), noInitWarn: true });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const retry = async (f) => { for (let i = 0; ; i++) try { return await f(); } catch (e) { if (i >= 5) throw e; await sleep(1500 * (i + 1)); } };
 const fin = (await retry(async () => api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead()))).number.toNumber();
-const end = Math.min(+arg("end", fin), fin), start = end - +arg("blocks", 500) + 1;
+const end = Math.min(END ?? fin, fin), start = Math.max(1, end - N + 1);
 const spec = async (b) => (await retry(async () => api.rpc.state.getRuntimeVersion(await api.rpc.chain.getBlockHash(b)))).specVersion.toNumber();
 const [s0, s1] = [await spec(start - 1), await spec(end)];
 if (s0 !== s1 || s1 !== api.runtimeVersion.specVersion.toNumber()) { console.error(`runtime changed in range (${s0} -> ${s1}): use a smaller range`); process.exit(2); }
@@ -35,4 +41,6 @@ for (const r of rows) { const k = `${r.cooperative ? "cooperative" : "unilateral
 console.log(`${api.runtimeVersion.specName} ${s1} blocks ${start}-${end}: ${rows.length} settlements, miners paid ${Number(paid / 10n ** 14n) / 1e4} FLOP`, n, Object.keys(why).length ? why : "");
 for (const r of rows.filter((r) => r.status === "differs")) console.log(`DIFFERS block ${r.block} ${r.id}: ${r.why}`);
 if (unread.length) console.log(`UNREAD ${unread.length} blocks: ${unread.slice(0, 10)}`);
-process.exit(unread.length ? 2 : rows.some((r) => r.status === "differs") ? 1 : 0);
+const checked = rows.filter((r) => r.status !== "unchecked").length;
+if (!checked || checked * 2 < rows.length) console.log(`TOO FEW CHECKED: ${checked} of ${rows.length}`);
+process.exit(exitCode(rows, unread.length));

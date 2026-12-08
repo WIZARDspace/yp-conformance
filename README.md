@@ -1,6 +1,7 @@
 # yp-conformance
 
-Checks the FLOP Yellow Paper against itself and alerts when something new turns up. It is
+Checks the FLOP Yellow Paper against itself and against the live testnet
+([`onchain/`](#live-chain-checks-onchain)), and alerts when something new turns up in the paper. It is
 read-only: it never posts anything. A finding is a lead to verify by hand before citing it.
 
 It compares the hosted edition (https://flop.finance/intro/yellowpaper/) with the mirror
@@ -69,7 +70,8 @@ python3 test_onchain.py                 # tests, no network
 `params_check.py` uses the chain item each parameter names under `on_chain:` in the params YAML. Its checks
 stop there: parameters marked `source_only` are counted, not checked. `settle_check.mjs` recomputes each payout
 from the escrow (cooperative close) or the stored tariff (unilateral close). It does not check refunds, or that
-the claimed work was done. Both exit 1 on a mismatch and 2 if the check broke.
+the claimed work was done. Both exit 0 only
+if enough was checked and it all matched, 1 on a mismatch, and 2 if the check broke or could not check enough.
 
 ## Schedule
 

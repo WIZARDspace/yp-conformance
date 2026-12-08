@@ -19,3 +19,9 @@ export function judge(s) {
   if (s.burned !== 0n) bad.push(`burned ${s.burned} != 0`);
   return bad.length ? { status: "differs", why: bad.join("; ") } : { status: "ok", why: "" };
 }
+// Exit status: 2 = blocks unread, or fewer than half the settlements (or none) could be checked; 1 = a mismatch; 0 = all checked match.
+export function exitCode(rows, unread) {
+  const checked = rows.filter((r) => r.status !== "unchecked").length;
+  if (unread || !checked || checked * 2 < rows.length) return 2;
+  return rows.some((r) => r.status === "differs") ? 1 : 0;
+}
