@@ -53,6 +53,36 @@ class Split(unittest.TestCase):
     def test_unilateral_no_tariff(self): self.assertEqual(self.judge(cooperative=False), "unchecked")
     def test_payable_over_escrow(self): self.assertEqual(self.judge(cooperative=False, tariff="926233304158604182n"), "differs")
 
+@unittest.skipUnless(NODE, "node not found")
+class Outcomes(unittest.TestCase):
+    """What became of a channel. Blocks: range 1000-9000, warm-up 600, maturity 3700."""
+    def js(self, events, expr):
+        prog = f'import * as o from "./outcomes.mjs"; const m = {{}}; for (const [b, n, f] of {json.dumps(events)}) o.apply(m, b, n, f); const L = o.cohort(m, 1000, 9000, 3700, 600); console.log(JSON.stringify({expr}))'
+        p = subprocess.run([NODE, "--input-type=module", "-e", prog], cwd=Path(__file__).parent, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+    def ev(self, b, name, cid="0x1"): return [b, name, {"channel_id": cid, "agent": "a", "miner": "m", "escrow": 1}]
+    def one(self, *evs, dur=1200): return self.js(list(evs), f"(L[0].maxDuration = {dur}, [L[0].kind, o.outcome(L[0], 9000), o.stage(L[0])])")
+    def test_offer_settled(self): self.assertEqual(self.one(self.ev(2000, "ChannelOpened"), self.ev(2000, "OfferAccepted"), self.ev(2100, "Settled"))[:2], ["offer", "settled"])
+    def test_force_kept_after_ack(self): self.assertEqual(self.one(self.ev(2000, "ForceOpenRequested"), self.ev(2010, "ChannelOpened"), self.ev(2300, "Settled"))[:2], ["force", "settled"])
+    def test_never_acked_is_not_a_failed_session(self):
+        self.assertEqual(self.js([self.ev(2000, "ForceOpenRequested"), self.ev(2700, "ForceOpenExpired")], "o.rate(L, 9000)")["bad"], 0)
+    def test_refund_is_failed(self): self.assertEqual(self.js([self.ev(2000, "ChannelOpened"), self.ev(3300, "TimedOutRefunded")], "o.rate(L, 9000)"), {"ok": 0, "bad": 1, "other": 0, "pct": 100})
+    def test_past_lifetime_unclaimed(self): self.assertEqual(self.one(self.ev(2000, "ChannelOpened"))[1], "expired")
+    def test_still_running(self): self.assertEqual(self.one(self.ev(5000, "ChannelOpened"), dur=4000)[1], "running")
+    def test_pending_claim_is_undecided(self):
+        for n in ("SettlementPosted", "DisputeOpened", "ToplocEscalationOpened"):
+            self.assertEqual(self.one(self.ev(2000, "ChannelOpened"), self.ev(2100, n))[1], "held", n)
+    def test_pending_claim_then_settled(self): self.assertEqual(self.one(self.ev(2000, "ChannelOpened"), self.ev(2100, "SettlementPosted"), self.ev(2200, "Settled"))[1], "settled")
+    def test_unknown_lifetime_is_undecided(self): self.assertEqual(self.one(self.ev(2000, "ChannelOpened"), dur="null")[1], "unknown")
+    def test_stage(self):
+        self.assertEqual(self.one(self.ev(2000, "ChannelOpened"), self.ev(2100, "SessionEvidenceRegistered"))[2], "session evidence registered")
+        self.assertEqual(self.one(self.ev(2000, "ChannelOpened"), self.ev(2100, "ToplocEvidenceSubmitted"))[2], "TOPLOC evidence on chain")
+    def test_warmup_drops_acks_of_older_requests(self): self.assertEqual(self.js([self.ev(1300, "ChannelOpened")], "L.length"), 0)
+    def test_immature_dropped(self): self.assertEqual(self.js([self.ev(5301, "ChannelOpened")], "L.length"), 0)
+    def test_opened_before_range_dropped(self): self.assertEqual(self.js([self.ev(2000, "Settled")], "L.length"), 0)
+    def test_forward_left_out(self): self.assertEqual(self.js([self.ev(2000, "ChannelOpened"), self.ev(2000, "ForwardChannelOpened")], "L.length"), 0)
+
 class ParamsExit(unittest.TestCase):
     """The exit status is what a script trusts: 0 only if enough was compared, 1 only for a real mismatch."""
     def run_main(self, yaml_text, chain="600", n=90):
@@ -95,6 +125,11 @@ class SettleRun(unittest.TestCase):
             self.assertEqual(self.rc("--blocks", v), 2, v)
     def test_blocks_without_value(self): self.assertEqual(self.rc("--blocks"), 2)
     def test_unreachable_rpc(self): self.assertEqual(self.rc("--blocks", "5"), 2)
+    def test_outcome_unreachable_rpc(self):
+        p = subprocess.run([NODE, "outcome_check.mjs", "--rpc", "http://127.0.0.1:9"], cwd=Path(__file__).parent, capture_output=True, timeout=120, env={**os.environ, "TRIES": "1"})
+        self.assertEqual(p.returncode, 2, p.stderr)
+    def test_outcome_bad_number(self):
+        self.assertEqual(subprocess.run([NODE, "outcome_check.mjs", "--mature", "x"], cwd=Path(__file__).parent, capture_output=True, timeout=60).returncode, 2)
 
 if __name__ == "__main__":
     unittest.main()

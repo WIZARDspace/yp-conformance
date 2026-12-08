@@ -58,12 +58,13 @@ from a directory instead of the network. `YPC_STATE`, `YPC_ALERT`, `YPC_REPORTS`
 
 ## Live chain checks (`onchain/`)
 
-Does the running testnet do what the Yellow Paper says? Both are read-only and need no key or FLOP.
+Does the running testnet do what the Yellow Paper says? All are read-only and need no key or FLOP.
 
 ```sh
 cd onchain && npm install && pip install pyyaml
 python3 params_check.py                 # published parameters vs runtime constants, at one finalized block
 node settle_check.mjs --blocks 600      # every settlement vs R12.1a's exact 85/15 split and 1% audit earmark
+node outcome_check.mjs --cache c.json   # share of opened sessions that were not paid out, and how far they got
 python3 test_onchain.py                 # tests, no network
 ```
 
@@ -72,6 +73,10 @@ stop there: parameters marked `source_only` are counted, not checked. `settle_ch
 from the escrow (cooperative close) or the stored tariff (unilateral close). It does not check refunds, or that
 the claimed work was done. Both exit 0 only
 if enough was checked and it all matched, 1 on a mismatch, and 2 if the check broke or could not check enough.
+
+`outcome_check.mjs` is a measurement, not a pass/fail check: it exits 0 once the report is printed and 2 if it broke.
+A session counts as failed if it opened but was not paid out, whoever was at fault. The default 9,000 blocks take
+about half an hour on the public RPC; re-run with the same `--cache` to resume.
 
 ## Schedule
 
